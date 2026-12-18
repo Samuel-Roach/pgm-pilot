@@ -1,0 +1,80 @@
+<?xml version="1.0"?>
+<!-- 5 Control Points: push through the points in a line and own all five. -->
+<map proto="1.5.1">
+<name>Untitled 5CP Map</name>
+<version>1.0.0</version>
+<objective>Capture all five control points.</objective>
+<gamemode>5cp</gamemode>
+<authors>
+    <author uuid="00000000-0000-0000-0000-000000000000"/>
+</authors>
+<teams>
+    <team id="red-team" color="dark red" max="12" max-overfill="16">Red</team>
+    <team id="blue-team" color="blue" max="12" max-overfill="16">Blue</team>
+</teams>
+<kits>
+    <kit id="spawn-kit">
+        <clear/>
+        <item slot="0" unbreakable="true" material="iron sword"/>
+        <item slot="1" unbreakable="true" material="bow"/>
+        <item slot="2" material="golden apple"/>
+        <item slot="28" amount="32" material="arrow"/>
+        <helmet unbreakable="true" team-color="true" material="leather helmet"/>
+        <chestplate unbreakable="true" team-color="true" material="leather chestplate"/>
+        <leggings unbreakable="true" team-color="true" material="leather leggings"/>
+        <boots unbreakable="true" team-color="true" material="leather boots"/>
+    </kit>
+</kits>
+<spawns>
+    <spawn team="red-team" kit="spawn-kit" yaw="-90">
+        <regions>
+            <point>-50.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <spawn team="blue-team" kit="spawn-kit" yaw="90">
+        <regions>
+            <point>50.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <default yaw="0">
+        <regions>
+            <point>0.5,80,0.5</point>
+        </regions>
+    </default>
+</spawns>
+<filters>
+    <team id="only-red">red-team</team>
+    <team id="only-blue">blue-team</team>
+</filters>
+<regions>
+    <union id="spawns">
+        <cuboid id="red-spawn" min="-55,60,-5" max="-44,72,6"/>
+        <cuboid id="blue-spawn" min="45,60,-5" max="56,72,6"/>
+    </union>
+    <cylinder id="red-last-capture" base="-40.5,64,0.5" radius="4" height="4"/>
+    <cylinder id="red-second-capture" base="-20.5,64,0.5" radius="4" height="4"/>
+    <cylinder id="middle-capture" base="0.5,64,0.5" radius="4" height="4"/>
+    <cylinder id="blue-second-capture" base="20.5,64,0.5" radius="4" height="4"/>
+    <cylinder id="blue-last-capture" base="40.5,64,0.5" radius="4" height="4"/>
+    <apply enter="only-red" region="red-spawn" message="You may not enter the enemy spawn!"/>
+    <apply enter="only-blue" region="blue-spawn" message="You may not enter the enemy spawn!"/>
+    <apply block="never" region="spawns" message="You may not modify spawns!"/>
+</regions>
+<control-points capture-time="15s" neutral-state="true" permanent="false" required="true">
+    <control-point id="red-last" name="Red Last" capture="red-last-capture"/>
+    <control-point id="red-second" name="Red Second" capture="red-second-capture"/>
+    <control-point id="middle" name="Middle" capture="middle-capture"/>
+    <control-point id="blue-second" name="Blue Second" capture="blue-second-capture"/>
+    <control-point id="blue-last" name="Blue Last" capture="blue-last-capture"/>
+</control-points>
+<time>20m</time>
+<hunger>
+    <depletion>off</depletion>
+</hunger>
+<itemremove>
+    <item>leather helmet</item>
+    <item>leather chestplate</item>
+    <item>leather leggings</item>
+    <item>leather boots</item>
+</itemremove>
+</map>

@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<!-- Free for All: no teams; every kill scores. -->
+<map proto="1.5.1">
+<name>Untitled FFA Map</name>
+<version>1.0.0</version>
+<objective>Get the most kills.</objective>
+<gamemode>ffa</gamemode>
+<authors>
+    <author uuid="00000000-0000-0000-0000-000000000000"/>
+</authors>
+<players max="24" colors="true"/>
+<kits>
+    <kit id="spawn-kit">
+        <clear/>
+        <item slot="0" unbreakable="true" material="iron sword"/>
+        <item slot="1" unbreakable="true" material="bow"/>
+        <item slot="2" material="golden apple"/>
+        <item slot="28" amount="32" material="arrow"/>
+        <helmet unbreakable="true" material="leather helmet"/>
+        <chestplate unbreakable="true" material="leather chestplate"/>
+        <leggings unbreakable="true" material="leather leggings"/>
+        <boots unbreakable="true" material="leather boots"/>
+    </kit>
+</kits>
+<spawns>
+    <spawn kit="spawn-kit" spread="true" safe="true">
+        <regions>
+            <cylinder id="player-spawn" base="0.5,64,0.5" radius="20" height="1"/>
+        </regions>
+    </spawn>
+    <default yaw="0">
+        <regions>
+            <point>0.5,80,0.5</point>
+        </regions>
+    </default>
+</spawns>
+<score>
+    <kills>1</kills>
+</score>
+<time>10m</time>
+<hunger>
+    <depletion>off</depletion>
+</hunger>
+<itemremove>
+    <item>leather helmet</item>
+    <item>leather chestplate</item>
+    <item>leather leggings</item>
+    <item>leather boots</item>
+</itemremove>
+</map>

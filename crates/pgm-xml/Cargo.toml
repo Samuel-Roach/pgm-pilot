@@ -1,0 +1,9 @@
+[package]
+name = "pgm-xml"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lossless XML syntax tree for PGM map.xml: parse, edit and print back byte-for-byte"
+
+[dependencies]

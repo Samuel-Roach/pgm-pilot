@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<!-- Survival Games: one life each, loot from chests, last player alive wins. -->
+<map proto="1.5.1">
+<name>Untitled SG Map</name>
+<version>1.0.0</version>
+<objective>Loot chests and be the last one standing.</objective>
+<gamemode>sg</gamemode>
+<authors>
+    <author uuid="00000000-0000-0000-0000-000000000000"/>
+</authors>
+<players max="24" colors="true"/>
+<kits>
+    <kit id="spawn-kit">
+        <clear/>
+        <item slot="0" material="wood sword"/>
+        <helmet unbreakable="true" material="leather helmet"/>
+        <chestplate unbreakable="true" material="leather chestplate"/>
+        <leggings unbreakable="true" material="leather leggings"/>
+        <boots unbreakable="true" material="leather boots"/>
+    </kit>
+</kits>
+<spawns>
+    <spawn kit="spawn-kit" spread="true" safe="true">
+        <regions>
+            <cylinder id="player-spawn" base="0.5,64,0.5" radius="20" height="1"/>
+        </regions>
+    </spawn>
+    <default yaw="0">
+        <regions>
+            <point>0.5,80,0.5</point>
+        </regions>
+    </default>
+</spawns>
+<blitz>
+    <lives>1</lives>
+</blitz>
+<time>20m</time>
+<hunger>
+    <depletion>off</depletion>
+</hunger>
+<itemremove>
+    <item>leather helmet</item>
+    <item>leather chestplate</item>
+    <item>leather leggings</item>
+    <item>leather boots</item>
+</itemremove>
+</map>

@@ -1,0 +1,1455 @@
+//! The window's root view: the welcome screen, then a world with its map.xml.
+//!
+//! The XML text is the single source of truth. The 3D view, the map, the
+//! outliner and every form read from the parsed tree after each edit, and
+//! write back with range edits through the editor, so typing and clicking
+//! stay in sync both ways. The panels for each mode live in `panels/`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{AnimationExt, SharedString, 
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, PathPromptOptions, Subscription, Window, actions, div,
+    prelude::*, px,
+};
+use pgm_world::topdown::{TopDown, render_top_down};
+use pgm_world::voxels::{Voxels, load_voxels};
+use pgm_world::{LevelDat, read_level_dat};
+use pgm_xml::edit::set_attr;
+use pgm_xml::model::{self, Shape};
+use pgm_xml::pgm::{self, FeatureIndex, Namespace, RenameError};
+use pgm_xml::regions;
+use pgm_xml::syntax::Severity;
+use pgm_xml::{Document, NodeId};
+
+use crate::editor::{Redo, Undo, XmlEditor};
+use crate::icons::icon;
+use crate::line_input::LineInput;
+use crate::map_view::{MapEvent, MapView, Tool, ViewMode};
+use crate::templates::TEMPLATES;
+use crate::theme::{self, color, plural};
+use crate::viewport::mesh::{TerrainMesh, build_terrain};
+use crate::viewport::{DrawTool, Look, Viewport, ViewportEvent};
+use crate::{mojang, recent};
+
+actions!(pilot, [OpenWorld, SaveMap, CloseWorld, ShowPrune, ShowRegions, ShowMeta, ShowXml, ShowExport]);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Prune,
+    Regions,
+    Meta,
+    Xml,
+    Export,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 5] = [Mode::Prune, Mode::Regions, Mode::Meta, Mode::Xml, Mode::Export];
+    /// The name in the top bar of a narrow window.
+    pub fn tiny_label(self) -> &'static str {
+        match self {
+            Mode::Regions => "3D",
+            Mode::Meta => "Modules",
+            m => m.label(),
+        }
+    }
+    /// The name in the top bar.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Mode::Meta => "Modules",
+            m => m.label(),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Prune => "Prune",
+            Mode::Regions => "Regions",
+            Mode::Meta => "Metadata & Modules",
+            Mode::Xml => "XML",
+            Mode::Export => "Export",
+        }
+    }
+}
+
+/// What the centre of Regions mode shows (the Layers panel's views).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Render,
+    Map,
+    Height,
+    Schematic,
+    Chunks,
+}
+
+impl View {
+    pub const ALL: [View; 5] = [View::Render, View::Map, View::Height, View::Schematic, View::Chunks];
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Render => "Render",
+            View::Map => "Map",
+            View::Height => "Height",
+            View::Schematic => "Schematic",
+            View::Chunks => "Chunks",
+        }
+    }
+    pub fn is_3d(self) -> bool {
+        matches!(self, View::Render | View::Schematic)
+    }
+}
+
+/// What the XML dock under the viewport shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockTab {
+    Xml,
+    Problems,
+    Outline,
+}
+
+/// What is selected, stable across re-parses: an id if it has one, else its position.
+#[derive(Clone, PartialEq)]
+pub struct Selection {
+    pub start: usize,
+    pub kind: String,
+    pub id: Option<String>,
+}
+
+pub struct Project {
+    pub world: PathBuf,
+    pub level: Option<LevelDat>,
+    pub top: Arc<TopDown>,
+    pub map: Entity<MapView>,
+    pub viewport: Entity<Viewport>,
+    pub editor: Option<Entity<XmlEditor>>,
+    pub xml_path: PathBuf,
+    pub world_bytes: u64,
+}
+
+/// What the welcome screen found in a folder before opening it.
+#[derive(Clone)]
+pub struct WorldCheck {
+    pub path: PathBuf,
+    pub level: Option<LevelDat>,
+    pub dimension: Option<pgm_world::Dimension>,
+    pub region_files: usize,
+    pub bytes: u64,
+    pub xml: Option<(Option<String>, Option<String>)>,
+}
+
+pub enum Screen {
+    Welcome(Option<WorldCheck>),
+    Loading(PathBuf),
+    Open(Box<Project>),
+}
+
+pub struct Problem {
+    pub offset: usize,
+    pub message: String,
+    pub error: bool,
+}
+
+pub struct Workspace {
+    pub focus: FocusHandle,
+    pub screen: Screen,
+    pub mode: Mode,
+    pub view: View,
+    pub dock: DockTab,
+    pub layers_open: bool,
+    pub selection: Option<Selection>,
+    pub attr_inputs: Vec<(String, Entity<LineInput>)>,
+    pub bound_inputs: Vec<Entity<LineInput>>,
+    pub id_input: Entity<LineInput>,
+    pub meta_inputs: Vec<(&'static str, Entity<LineInput>)>,
+    pub team_inputs: Vec<(String, [Entity<LineInput>; 4])>,
+    pub author_input: Entity<LineInput>,
+    /// Whether people added by name go in `<contributors>` rather than `<authors>`.
+    pub add_as_contributor: bool,
+    /// The order people are listed in Map info, by UUID or name.
+    pub people_order: Vec<String>,
+    pub outline_filter: Entity<LineInput>,
+    pub export_dest: Entity<LineInput>,
+    pub rename: Entity<LineInput>,
+    pub rename_target: Option<(Namespace, String)>,
+    pub show_suggestions: bool,
+    /// The open section in Metadata & Modules: `info`, `teams` or a module tag.
+    pub meta_section: String,
+    /// Inputs of module forms, keyed by element path and attribute (`7.2@team`) or `7.2#text`.
+    pub module_inputs: HashMap<String, Entity<LineInput>>,
+    /// Rows whose open/closed state differs from their default.
+    pub module_toggled: HashSet<String>,
+    /// Unset fields the user chose to fill in.
+    pub module_pending: HashSet<String>,
+    /// The open option picker, by field key.
+    pub module_popup: Option<String>,
+    /// A picker that is closing, kept on screen for its exit transition.
+    pub popup_exit: Option<String>,
+    /// The picker just closed by a click outside it, and when.
+    pub popup_closed: Option<(String, std::time::Instant)>,
+    /// The selected kit slot: the kit's path and the slot key (`0`–`35`, `helmet`…).
+    pub kit_sel: Option<(String, String)>,
+    /// Where the selection ring was before, so it can move to the new slot.
+    pub kit_ring_from: Option<String>,
+    pub kit_flight: Option<crate::panels::kit::Flight>,
+    pub kit_scrub: Option<crate::panels::kit::Scrub>,
+    /// A scrubbed amount springing back from past its bounds: key and overshoot.
+    pub kit_settle: Option<(String, f32)>,
+    /// The switch the user just flipped, so only it animates.
+    pub flip: Option<String>,
+    /// Something that just succeeded and pulses once.
+    pub pulse: Option<String>,
+    /// Outliner groups folded away, and groups hidden from the 3D view.
+    pub outline_collapsed: std::collections::HashSet<String>,
+    pub outline_hidden: std::collections::HashSet<String>,
+    /// Whether the map.xml dock under the 3D view is folded down to its tabs.
+    pub dock_collapsed: bool,
+    /// The map.xml panel's width, and a resize in progress (pointer x, width at the start).
+    pub xml_w: f32,
+    pub xml_drag: Option<(f32, f32)>,
+    /// Bumped each time map.xml opens, to replay its entrance only then.
+    pub xml_anim: usize,
+    /// The message the toast last showed, and a count of messages shown.
+    pub toast_shown: Option<String>,
+    /// Width of field names in module forms; narrower in the region inspector.
+    pub field_label_w: f32,
+    pub toast_n: usize,
+    /// Whether the map.xml panel is shown beside the module forms.
+    pub xml_open: bool,
+    /// Bumped on each animated change, to give animations fresh ids.
+    pub seq: u64,
+    /// The tab the mode underline is moving from.
+    pub tab_from: Option<usize>,
+    pub message: Option<(String, bool)>,
+    pub author_names: HashMap<String, String>,
+    pub recent: Vec<PathBuf>,
+    pub start_fresh: bool,
+    _subs: Vec<Subscription>,
+    _editor_sub: Option<Subscription>,
+}
+
+pub fn input(
+    placeholder: &str,
+    mono: bool,
+    cx: &mut Context<Workspace>,
+    on_submit: impl Fn(&mut Workspace, String, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Entity<LineInput> {
+    let weak = cx.entity().downgrade();
+    let on_submit = Rc::new(on_submit);
+    cx.new(|cx| {
+        let mut i = LineInput::new(placeholder, cx);
+        i.mono = mono;
+        i.on_submit = Some(Rc::new(move |text, window, cx| {
+            let f = on_submit.clone();
+            let _ = weak.update(cx, |this, cx| f(this, text, window, cx));
+        }));
+        i
+    })
+}
+
+fn dir_size(path: &Path) -> u64 {
+    std::fs::read_dir(path)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => dir_size(&e.path()),
+                    _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+pub fn check_world(path: &Path) -> WorldCheck {
+    let level = read_level_dat(&path.join("level.dat")).ok();
+    let region = pgm_world::find_region_dir(path);
+    let region_files = region
+        .as_ref()
+        .and_then(|(_, d)| std::fs::read_dir(d).ok())
+        .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "mca")).count())
+        .unwrap_or(0);
+    let xml = std::fs::read_to_string(path.join("map.xml")).ok().map(|text| {
+        let doc = Document::parse(&text);
+        let m = model::meta(&doc);
+        (m.name, m.proto)
+    });
+    WorldCheck { path: path.to_path_buf(), level, dimension: region.map(|(d, _)| d), region_files, bytes: dir_size(path), xml }
+}
+
+impl Workspace {
+    pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let meta_inputs = ["name", "version", "objective", "created"]
+            .into_iter()
+            .map(|tag| (tag, input(if tag == "created" { "YYYY-MM-DD" } else { tag }, tag == "created", cx, move |this, text, _, cx| this.edit_doc(cx, |doc| model::set_header_text(doc, tag, text.trim()).into_iter().collect()))))
+            .collect();
+        let bound_inputs = (0..8).map(|i| input("", true, cx, move |this, text, _, cx| this.set_bound(i, text, cx))).collect();
+        let id_input = input("id", true, cx, |this, text, _, cx| this.rename_selected(text, cx));
+        let author_input = input("Add by Minecraft username", false, cx, |this, text, _, cx| this.add_author(text, cx));
+        let outline_filter = input("Filter regions, teams, kits…", false, cx, |_, _, _, cx| cx.notify());
+        let export_dest = input("Export folder", true, cx, |_, _, _, cx| cx.notify());
+        let rename = input("new id", true, cx, |this, text, _, cx| this.do_rename(text, cx));
+        let mut this = Workspace {
+            focus: cx.focus_handle(),
+            screen: Screen::Welcome(None),
+            mode: Mode::Regions,
+            view: View::Render,
+            dock: DockTab::Xml,
+            layers_open: false,
+            selection: None,
+            attr_inputs: Vec::new(),
+            bound_inputs,
+            id_input,
+            meta_inputs,
+            team_inputs: Vec::new(),
+            author_input,
+            add_as_contributor: false,
+            people_order: Vec::new(),
+            outline_filter,
+            export_dest,
+            rename,
+            rename_target: None,
+            show_suggestions: false,
+            meta_section: "info".into(),
+            module_inputs: HashMap::new(),
+            module_toggled: HashSet::new(),
+            module_pending: HashSet::new(),
+            module_popup: None,
+            popup_exit: None,
+            popup_closed: None,
+            kit_sel: None,
+            kit_ring_from: None,
+            kit_flight: None,
+            kit_scrub: None,
+            kit_settle: None,
+            flip: None,
+            pulse: None,
+            xml_open: false,
+            toast_shown: None,
+            field_label_w: 120.,
+            toast_n: 0,
+            xml_w: 480.,
+            xml_drag: None,
+            xml_anim: 0,
+            dock_collapsed: false,
+            outline_collapsed: Default::default(),
+            outline_hidden: Default::default(),
+            seq: 0,
+            tab_from: None,
+            message: None,
+            author_names: HashMap::new(),
+            recent: recent::load(),
+            start_fresh: false,
+            _subs: Vec::new(),
+            _editor_sub: None,
+        };
+        if let Some(path) = start {
+            this.open_world(path, false, window, cx);
+        }
+        this
+    }
+
+    // --- Opening and saving ------------------------------------------------
+
+    pub fn prompt_open(&mut self, _: &OpenWorld, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Choose world".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.check(path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows what a folder holds before opening it.
+    pub fn check(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+        self.message = None;
+        let task = cx.background_spawn(async move { check_world(&path) });
+        cx.spawn(async move |this, cx| {
+            let checked = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.screen, Screen::Welcome(_)) {
+                    this.screen = Screen::Welcome(Some(checked));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_world(&mut self, path: PathBuf, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+        self.screen = Screen::Loading(path.clone());
+        self.message = None;
+        self.start_fresh = fresh;
+        cx.notify();
+        let world = path.clone();
+        let task = cx.background_spawn(async move {
+            let level = read_level_dat(&world.join("level.dat")).ok();
+            let top = render_top_down(&world)?;
+            let voxels = load_voxels(&world)?;
+            let atlas = crate::block_textures::load(&voxels.names);
+            let mesh = build_terrain(&voxels, atlas);
+            let xml = if fresh { None } else { std::fs::read_to_string(world.join("map.xml")).ok() };
+            let bytes = dir_size(&world);
+            anyhow::Ok((level, top, voxels, mesh, xml, bytes))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((level, top, voxels, mesh, xml, bytes)) => this.finish_open(path, level, top, voxels, mesh, xml, bytes, window, cx),
+                Err(e) => {
+                    this.screen = Screen::Welcome(None);
+                    this.message = Some((format!("Couldn't open {}: {e:#}", path.display()), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open(
+        &mut self,
+        world: PathBuf,
+        level: Option<LevelDat>,
+        top: TopDown,
+        voxels: Voxels,
+        mesh: TerrainMesh,
+        xml: Option<String>,
+        bytes: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        recent::push(&world);
+        self.recent = recent::load();
+        let top = Arc::new(top);
+        let voxels = Arc::new(voxels);
+        let failures = top.failures.len();
+        let map = cx.new(|_| MapView::new(top.clone()));
+        let viewport = cx.new(|cx| Viewport::new(voxels.clone(), mesh, cx));
+        let subs = vec![
+            cx.subscribe_in(&map, window, |this, _, ev: &MapEvent, window, cx| match ev {
+                MapEvent::Selected(el) => this.select_element_from_view(*el, window, cx),
+                MapEvent::PruneChanged => cx.notify(),
+            }),
+            cx.subscribe_in(&viewport, window, |this, _, ev: &ViewportEvent, window, cx| this.on_viewport(ev, window, cx)),
+        ];
+        self._subs = subs;
+        self._editor_sub = None;
+        let xml_path = world.join("map.xml");
+        let parent = world.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dest = parent.join(format!("{}-export", world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        self.export_dest.update(cx, |i, cx| i.set_content(&dest.display().to_string(), cx));
+        self.screen = Screen::Open(Box::new(Project { world, level, top, map, viewport, editor: None, xml_path, world_bytes: bytes }));
+        self.selection = None;
+        self.attr_inputs.clear();
+        self.team_inputs.clear();
+        self.mode = Mode::Regions;
+        self.view = View::Render;
+        if let Some(text) = xml {
+            self.attach_editor(text, false, window, cx);
+        }
+        // For screenshots and debugging: open straight into a mode and section,
+        // e.g. PGM_PILOT_MODE=meta PGM_PILOT_SECTION=kits.
+        if let Ok(m) = std::env::var("PGM_PILOT_MODE") {
+            let mode = match m.as_str() {
+                "prune" => Some(Mode::Prune),
+                "meta" => Some(Mode::Meta),
+                "xml" => Some(Mode::Xml),
+                "export" => Some(Mode::Export),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                self.set_mode(mode, window, cx);
+            }
+        }
+        if let Ok(section) = std::env::var("PGM_PILOT_SECTION") {
+            self.meta_section = section;
+        }
+        if let Ok(rows) = std::env::var("PGM_PILOT_TOGGLE") {
+            self.module_toggled.extend(rows.split(',').map(str::to_string));
+        }
+        if let Some((kit, slot)) = std::env::var("PGM_PILOT_KIT").ok().as_deref().and_then(|v| v.split_once(':')) {
+            self.kit_sel = Some((kit.to_string(), slot.to_string()));
+        }
+        self.xml_open = std::env::var("PGM_PILOT_XML").is_ok();
+        if let Ok(id) = std::env::var("PGM_PILOT_SELECT") {
+            let el = self.editor().and_then(|e| {
+                let doc = e.read(cx).doc();
+                FeatureIndex::build(doc).definitions.iter().find(|d| d.id == id).map(|d| d.element)
+            });
+            if let Some(el) = el {
+                self.jump_to(el, window, cx);
+            }
+        }
+        if failures > 0 {
+            self.message = Some((format!("{} could not be read and are left out", plural(failures, "chunk", "chunks")), true));
+        }
+        cx.notify();
+    }
+
+    fn attach_editor(&mut self, text: String, dirty: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Open(project) = &mut self.screen else { return };
+        let path = project.xml_path.clone();
+        let editor = cx.new(|cx| {
+            let mut e = XmlEditor::new(text, Some(path), cx);
+            e.dirty = dirty;
+            e
+        });
+        project.editor = Some(editor.clone());
+        self._editor_sub = Some(cx.observe_in(&editor, window, |this, _, window, cx| this.doc_changed(window, cx)));
+        self.doc_changed(window, cx);
+        self.lookup_author_names(cx);
+    }
+
+    pub fn create_from_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Open(project) = &self.screen else { return };
+        let t = &TEMPLATES[index];
+        let name = project.level.as_ref().and_then(|l| l.level_name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+            project.world.file_name().map(|n| n.to_string_lossy().replace('_', " ")).unwrap_or_default()
+        });
+        let doc = Document::parse(t.xml);
+        let text = match model::set_header_text(&doc, "name", &name) {
+            Some(edit) => pgm_xml::apply_edits(t.xml, &[edit]),
+            None => t.xml.to_string(),
+        };
+        self.attach_editor(text, true, window, cx);
+        self.message = Some((format!("Started from the {} template. Replace its placeholder regions by drawing your own, then save with ⌘S.", t.name), false));
+        cx.notify();
+    }
+
+    pub fn save(&mut self, _: &SaveMap, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let result = editor.update(cx, |e, cx| e.save_to_disk(cx));
+        self.message = Some(match result {
+            Ok(()) => {
+                self.seq += 1;
+                self.pulse = Some("saved".into());
+                return cx.notify();
+            }
+            Err(e) => (format!("Couldn't save map.xml: {e}"), true),
+        });
+        cx.notify();
+    }
+
+    pub fn close(&mut self, _: &CloseWorld, _: &mut Window, cx: &mut Context<Self>) {
+        self.screen = Screen::Welcome(None);
+        self._subs.clear();
+        self._editor_sub = None;
+        self.message = None;
+        cx.notify();
+    }
+
+    // --- Accessors -----------------------------------------------------------
+
+    pub fn project(&self) -> Option<&Project> {
+        match &self.screen {
+            Screen::Open(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn editor(&self) -> Option<Entity<XmlEditor>> {
+        self.project().and_then(|p| p.editor.clone())
+    }
+
+    pub fn map(&self) -> Option<Entity<MapView>> {
+        self.project().map(|p| p.map.clone())
+    }
+
+    pub fn viewport(&self) -> Option<Entity<Viewport>> {
+        self.project().map(|p| p.viewport.clone())
+    }
+
+    /// Gives the 2D map the 3D view's label setting.
+    pub fn sync_map_labels(&mut self, cx: &mut Context<Self>) {
+        let (Some(map), Some(vp)) = (self.map(), self.viewport()) else { return };
+        let l = vp.read(cx).layers;
+        map.update(cx, |m, cx| {
+            m.labels = (l.labels, l.labels_selected);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Applies edits computed from the current document.
+    pub fn edit_doc(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&Document) -> Vec<pgm_xml::TextEdit>) {
+        let Some(editor) = self.editor() else { return };
+        editor.update(cx, |ed, cx| {
+            let edits = f(ed.doc());
+            ed.apply_edits(&edits, cx);
+        });
+    }
+
+    pub fn resolve_selection(&self, doc: &Document) -> Option<NodeId> {
+        let sel = self.selection.as_ref()?;
+        if let Some(id) = &sel.id {
+            if let Some(el) = doc.elements().find(|&e| doc.name(e) == Some(sel.kind.as_str()) && doc.attr_value(e, "id").as_deref() == Some(id.as_str())) {
+                return Some(el);
+            }
+        }
+        doc.elements().find(|&e| doc.node(e).range.start == sel.start && doc.name(e) == Some(sel.kind.as_str()))
+    }
+
+    pub fn problems(doc: &Document) -> Vec<Problem> {
+        let index = FeatureIndex::build(doc);
+        let has_includes = doc.elements().any(|e| doc.name(e) == Some("include"));
+        let mut out: Vec<Problem> = doc.diagnostics.iter().map(|d| Problem { offset: d.range.start, message: d.message.clone(), error: d.severity == Severity::Error }).collect();
+        for r in index.unresolved(has_includes) {
+            out.push(Problem { offset: r.range.start, message: format!("unknown {} `{}`", r.ns.label(), r.id), error: true });
+        }
+        for (_, dup) in index.duplicates() {
+            out.push(Problem { offset: dup.range.start, message: format!("{} `{}` is defined twice", dup.ns.label(), dup.id), error: true });
+        }
+        out.sort_by_key(|p| p.offset);
+        out
+    }
+
+    // --- Sync --------------------------------------------------------------
+
+    /// Everything that reads the XML refreshes here, after every edit or cursor move.
+    pub fn doc_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(map), Some(viewport)) = (self.editor(), self.map(), self.viewport()) else { return };
+        let ed = editor.read(cx);
+        let doc = ed.doc();
+        let shapes = model::shapes(doc);
+        let colors: HashMap<String, [u8; 3]> = model::team_colors(doc).into_iter().map(|(t, c)| (t, model::chat_color(&c))).collect();
+        let selected = self.resolve_selection(doc);
+        let meta = model::meta(doc);
+        let cursor = ed.cursor();
+        let index = FeatureIndex::build(doc);
+
+        // Rename follows the cursor in the XML view and the selection elsewhere.
+        let at = |r: &std::ops::Range<usize>| r.start <= cursor && cursor <= r.end;
+        let target = if self.mode == Mode::Xml {
+            index
+                .definitions
+                .iter()
+                .find(|d| at(&d.range))
+                .map(|d| (d.ns, d.id.clone()))
+                .or_else(|| index.references.iter().find(|r| at(&r.range)).map(|r| (r.ns, r.id.clone())))
+                .or_else(|| {
+                    let el = doc.element_at(cursor)?;
+                    index.definitions.iter().find(|d| d.element == el).map(|d| (d.ns, d.id.clone()))
+                })
+        } else {
+            selected.and_then(|el| index.definitions.iter().find(|d| d.element == el)).map(|d| (d.ns, d.id.clone()))
+        };
+
+        // Attribute fields for selections without a drawable shape.
+        let sel_shape = selected.and_then(|el| shapes.iter().find(|s| s.element == el)).map(|s| s.shape);
+        let values: Vec<(String, String)> = selected
+            .and_then(|el| doc.node(el).element.as_ref().map(|e| (el, e)))
+            .map(|(el, e)| e.attrs.iter().map(|a| (doc.text[a.name.clone()].to_string(), doc.attr_value(el, &doc.text[a.name.clone()]).unwrap_or_default().into_owned())).collect())
+            .unwrap_or_default();
+        let sel_id = selected.and_then(|el| doc.attr_value(el, "id").map(|v| v.into_owned()));
+
+        // Teams for the metadata table.
+        let teams: Vec<(String, [String; 4])> = index
+            .definitions
+            .iter()
+            .filter(|d| d.ns == Namespace::Team && doc.node(d.element).parent.and_then(|p| doc.name(p)) == Some("teams"))
+            .map(|d| {
+                let a = |n: &str| doc.attr_value(d.element, n).map(|v| v.into_owned()).unwrap_or_default();
+                (d.id.clone(), [doc.simple_text(d.element).map(|t| t.trim().to_string()).unwrap_or_default(), a("color"), a("max"), a("max-overfill")])
+            })
+            .collect();
+
+        // Groups hidden from the outliner's eye buttons leave the 3D view too,
+        // except regions a visible objective uses (a wool's monument, a hill's capture area).
+        let shapes = if self.outline_hidden.is_empty() {
+            shapes
+        } else {
+            let groups = crate::panels::regions::outliner_groups(doc, &shapes, &colors);
+            let mut hidden = std::collections::HashSet::new();
+            let mut keep = std::collections::HashSet::new();
+            for (name, rows) in &groups {
+                let set = if self.outline_hidden.contains(*name) { &mut hidden } else { &mut keep };
+                set.extend(rows.iter().map(|r| r.element));
+            }
+            for (name, rows) in &groups {
+                if self.outline_hidden.contains(*name) {
+                    continue;
+                }
+                for r in rows {
+                    for d in &index.definitions {
+                        if d.ns == Namespace::Region && doc.node(r.element).element.as_ref().is_some_and(|e| e.attrs.iter().any(|a| doc.attr_value(r.element, &doc.text[a.name.clone()]).is_some_and(|v| v.split(',').any(|x| x.trim() == d.id)))) {
+                            keep.insert(d.element);
+                        }
+                    }
+                }
+            }
+            shapes.into_iter().filter(|s| !hidden.contains(&s.element) || keep.contains(&s.element)).collect()
+        };
+        map.update(cx, |m, cx| {
+            m.set_overlay(shapes.clone(), colors.clone(), cx);
+            m.selected = selected;
+        });
+        viewport.update(cx, |v, cx| v.set_overlay(shapes, colors, selected, cx));
+        for (tag, inp) in &self.meta_inputs {
+            let v = match *tag {
+                "name" => meta.name.clone(),
+                "version" => meta.version.clone(),
+                "created" => meta.created.clone(),
+                _ => meta.objective.clone(),
+            }
+            .unwrap_or_default();
+            inp.update(cx, |i, cx| i.sync(&v, window, cx));
+        }
+        // Bound fields follow the selected shape.
+        if let Some(shape) = sel_shape {
+            for (i, v) in bound_values(&shape).into_iter().enumerate() {
+                self.bound_inputs[i].update(cx, |inp, cx| inp.sync(&v, window, cx));
+            }
+        }
+        let id_text = sel_id.unwrap_or_default();
+        self.id_input.update(cx, |i, cx| i.sync(&id_text, window, cx));
+        let names: Vec<&String> = values.iter().map(|(n, _)| n).collect();
+        if names != self.attr_inputs.iter().map(|(n, _)| n).collect::<Vec<_>>() {
+            self.attr_inputs = values
+                .iter()
+                .map(|(name, _)| {
+                    let attr = name.clone();
+                    (name.clone(), input(name, true, cx, move |this, text, _, cx| this.set_selected_attr(&attr, text, cx)))
+                })
+                .collect();
+        }
+        for ((_, v), (_, inp)) in values.iter().zip(&self.attr_inputs) {
+            inp.update(cx, |i, cx| i.sync(v, window, cx));
+        }
+        let team_ids: Vec<&String> = teams.iter().map(|(id, _)| id).collect();
+        if team_ids != self.team_inputs.iter().map(|(id, _)| id).collect::<Vec<_>>() {
+            self.team_inputs = teams
+                .iter()
+                .map(|(id, _)| {
+                    let field = |k: usize, cx: &mut Context<Self>| {
+                        let id = id.clone();
+                        input(["display name", "colour", "max", "overfill"][k], k >= 2, cx, move |this, text, _, cx| this.set_team_field(&id, k, text, cx))
+                    };
+                    (id.clone(), [field(0, cx), field(1, cx), field(2, cx), field(3, cx)])
+                })
+                .collect();
+        }
+        for ((_, vals), (_, inputs)) in teams.iter().zip(&self.team_inputs) {
+            for (v, inp) in vals.iter().zip(inputs) {
+                inp.update(cx, |i, cx| i.sync(v, window, cx));
+            }
+        }
+        if target != self.rename_target {
+            if let Some((_, id)) = &target {
+                let id = id.clone();
+                self.rename.update(cx, |r, cx| r.sync(&id, window, cx));
+            }
+            self.rename_target = target;
+        }
+        let title = meta.name.unwrap_or_else(|| "Untitled".into());
+        window.set_window_title(&format!("{title} — PGM Pilot"));
+        cx.notify();
+    }
+
+    pub fn set_selection(&mut self, el: Option<NodeId>, doc: &Document) {
+        self.selection = el.map(|el| Selection {
+            start: doc.node(el).range.start,
+            kind: doc.name(el).unwrap_or_default().to_string(),
+            id: doc.attr_value(el, "id").map(|v| v.into_owned()),
+        });
+    }
+
+    fn select_element_from_view(&mut self, el: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let start = {
+            let ed = editor.read(cx);
+            self.set_selection(el, ed.doc());
+            el.map(|el| ed.doc().node(el).range.start)
+        };
+        if let Some(start) = start {
+            editor.update(cx, |ed, cx| ed.reveal_range(start..start, cx));
+        }
+        self.doc_changed(window, cx);
+    }
+
+    /// From the outliner: select it and show it in the view and the XML.
+    pub fn jump_to(&mut self, el: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(viewport)) = (self.editor(), self.viewport()) else { return };
+        let start = {
+            let ed = editor.read(cx);
+            let doc = ed.doc();
+            self.set_selection(Some(el), doc);
+            doc.node(el).range.start
+        };
+        viewport.update(cx, |v, cx| v.frame_element(el, cx));
+        if let Some(map) = self.map() {
+            map.update(cx, |m, cx| m.center_on(el, cx));
+        }
+        editor.update(cx, |ed, cx| ed.reveal_range(start..start, cx));
+        self.doc_changed(window, cx);
+    }
+
+    /// Shows an offset in the XML: the dock in Regions mode, else XML mode.
+    pub fn reveal(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        if self.mode == Mode::Regions {
+            self.dock = DockTab::Xml;
+            editor.update(cx, |e, cx| e.reveal_range(offset..offset, cx));
+        } else if self.mode == Mode::Meta {
+            // The XML sits beside the forms here: scroll it rather than leave the form.
+            editor.update(cx, |e, cx| e.reveal_range(offset..offset, cx));
+        } else {
+            self.mode = Mode::Xml;
+            editor.update(cx, |e, cx| e.select_range(offset..offset, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn on_viewport(&mut self, ev: &ViewportEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ViewportEvent::Selected(el) => self.select_element_from_view(*el, window, cx),
+            ViewportEvent::Create(shape) => self.create_region(*shape, window, cx),
+            ViewportEvent::Reshape { element, shape, first } => {
+                let Some(editor) = self.editor() else { return };
+                let (el, shape, first) = (*element, *shape, *first);
+                editor.update(cx, |ed, cx| {
+                    let edits = regions::set_shape(ed.doc(), el, &shape);
+                    ed.apply_edits_grouped(&edits, first, cx);
+                });
+            }
+            ViewportEvent::Delete(el) => self.delete_element(*el, cx),
+            ViewportEvent::LayersChanged => self.sync_map_labels(cx),
+        }
+    }
+
+    fn create_region(&mut self, shape: Shape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor().is_none() {
+            self.message = Some(("Pick a gamemode template first (XML tab), so the region has a map.xml to go in.".into(), true));
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.editor() else { return };
+        let kind = match shape {
+            Shape::Cylinder { .. } => "cylinder",
+            Shape::Sphere { .. } => "sphere",
+            Shape::Point(_) => "point",
+            Shape::Block(_) => "block",
+            Shape::Rectangle { .. } => "rectangle",
+            Shape::Circle { .. } => "circle",
+            Shape::Cuboid { .. } => "cuboid",
+        };
+        let id = regions::unique_id(editor.read(cx).doc(), &format!("new-{kind}"));
+        let xml = regions::shape_xml(&id, &shape);
+        editor.update(cx, |ed, cx| {
+            let edits: Vec<_> = regions::insert_region(ed.doc(), &xml).into_iter().collect();
+            ed.apply_edits(&edits, cx);
+        });
+        self.selection = Some(Selection { start: 0, kind: kind.into(), id: Some(id.clone()) });
+        if let Some(v) = self.viewport() {
+            v.update(cx, |v, cx| v.set_tool(DrawTool::Select, cx));
+        }
+        self.doc_changed(window, cx);
+        // Show the new line in the dock.
+        let start = {
+            let ed = editor.read(cx);
+            self.resolve_selection(ed.doc()).map(|el| ed.doc().node(el).range.start)
+        };
+        if let Some(start) = start {
+            editor.update(cx, |ed, cx| ed.reveal_range(start..start, cx));
+        }
+    }
+
+    /// Makes a union, complement or intersection of `members` and selects it.
+    pub fn create_composite(&mut self, kind: &'static str, members: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let word = match kind {
+            "union" => "plus",
+            "complement" => "minus",
+            _ => "and",
+        };
+        let base = members.iter().take(2).cloned().collect::<Vec<_>>().join(&format!("-{word}-"));
+        let id = regions::unique_id(editor.read(cx).doc(), &base);
+        editor.update(cx, |ed, cx| {
+            let xml = regions::composite_xml(ed.doc(), kind, &id, &members);
+            let edits: Vec<_> = regions::insert_region(ed.doc(), &xml).into_iter().collect();
+            ed.apply_edits(&edits, cx);
+        });
+        self.close_popup(cx);
+        self.selection = Some(Selection { start: 0, kind: kind.into(), id: Some(id) });
+        self.doc_changed(window, cx);
+    }
+
+    pub fn delete_element(&mut self, el: NodeId, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let (id, uses) = {
+            let doc = editor.read(cx).doc();
+            let id = doc.attr_value(el, "id").map(|v| v.into_owned());
+            let uses = id.as_ref().map_or(0, |id| FeatureIndex::build(doc).references_to(Namespace::Region, id).count());
+            (id, uses)
+        };
+        self.edit_doc(cx, |doc| vec![regions::remove_element(doc, el)]);
+        self.selection = None;
+        let name = id.map(|i| format!("`{i}`")).unwrap_or_else(|| "the region".into());
+        self.message = Some(if uses > 0 {
+            (format!("Deleted {name}. It was still used in {}; those now show as problems. ⌘Z brings it back.", plural(uses, "place", "places")), true)
+        } else {
+            (format!("Deleted {name}. ⌘Z brings it back."), false)
+        });
+        cx.notify();
+    }
+
+    /// One of the bound fields was edited: rebuild the shape with that value.
+    fn set_bound(&mut self, index: usize, text: String, cx: &mut Context<Self>) {
+        let (Some(editor), Some(viewport)) = (self.editor(), self.viewport()) else { return };
+        let Ok(value) = text.trim().parse::<f64>().or_else(|_| match text.trim() {
+            "oo" => Ok(f64::INFINITY),
+            "-oo" => Ok(f64::NEG_INFINITY),
+            _ => Err(()),
+        }) else {
+            self.message = Some((format!("`{}` isn't a number", text.trim()), true));
+            cx.notify();
+            return;
+        };
+        let el = self.resolve_selection(editor.read(cx).doc());
+        let Some(el) = el else { return };
+        let Some(shape) = viewport.read(cx).shape_of(el) else { return };
+        let shape = with_bound(shape, index, value);
+        self.edit_doc(cx, |doc| regions::set_shape(doc, el, &shape));
+    }
+
+    fn rename_selected(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let el = self.resolve_selection(editor.read(cx).doc());
+        let Some(el) = el else { return };
+        let old = editor.read(cx).doc().attr_value(el, "id").map(|v| v.into_owned());
+        match old {
+            Some(old) => {
+                let ns = FeatureIndex::build(editor.read(cx).doc()).definitions.iter().find(|d| d.element == el).map(|d| d.ns);
+                if let Some(ns) = ns {
+                    self.rename_target = Some((ns, old));
+                    self.do_rename(text, cx);
+                }
+            }
+            None => self.set_selected_attr("id", text, cx),
+        }
+    }
+
+    fn set_team_field(&mut self, team: &str, field: usize, text: String, cx: &mut Context<Self>) {
+        let team = team.to_string();
+        let value = text.trim().to_string();
+        self.edit_doc(cx, move |doc| {
+            let index = FeatureIndex::build(doc);
+            let Some(def) = index.definition(Namespace::Team, &team) else { return vec![] };
+            match field {
+                0 => pgm_xml::edit::set_text(doc, def.element, &value).into_iter().collect(),
+                1 => set_attr(doc, def.element, "color", &value).into_iter().collect(),
+                2 => set_attr(doc, def.element, "max", &value).into_iter().collect(),
+                _ if value.is_empty() => pgm_xml::edit::remove_attr(doc, def.element, "max-overfill").into_iter().collect(),
+                _ => set_attr(doc, def.element, "max-overfill", &value).into_iter().collect(),
+            }
+        });
+    }
+
+    pub fn set_selected_attr(&mut self, attr: &str, value: String, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let el = self.resolve_selection(editor.read(cx).doc());
+        let Some(el) = el else { return };
+        self.edit_doc(cx, |doc| set_attr(doc, el, attr, value.trim()).into_iter().collect());
+        if attr == "id" {
+            if let Some(sel) = &mut self.selection {
+                sel.id = Some(value.trim().to_string());
+            }
+        }
+    }
+
+    pub fn do_rename(&mut self, new: String, cx: &mut Context<Self>) {
+        let (Some(editor), Some((ns, old))) = (self.editor(), self.rename_target.clone()) else { return };
+        let new = new.trim().to_string();
+        if new == old {
+            return;
+        }
+        let result = pgm::rename(editor.read(cx).doc(), ns, &old, &new);
+        self.message = Some(match result {
+            Ok(edits) => {
+                let n = edits.len();
+                editor.update(cx, |ed, cx| ed.apply_edits(&edits, cx));
+                if let Some(sel) = &mut self.selection {
+                    if sel.id.as_deref() == Some(old.as_str()) {
+                        sel.id = Some(new.clone());
+                    }
+                }
+                self.rename_target = Some((ns, new.clone()));
+                (format!("Renamed {} `{old}` to `{new}` in {}", ns.label(), plural(n, "place", "places")), false)
+            }
+            Err(RenameError::AlreadyExists) => (format!("A {} called `{new}` already exists", ns.label()), true),
+            Err(RenameError::InvalidId) => ("Ids can't be empty or contain quotes, <, >, & or commas".into(), true),
+            Err(RenameError::NotFound) => (format!("`{old}` is used but never defined, so there's nothing to rename"), true),
+        });
+        cx.notify();
+    }
+
+    pub fn add_author(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.message = Some((format!("Looking up {name}…"), false));
+        cx.notify();
+        let lookup_name = name.clone();
+        let task = cx.background_spawn(async move { mojang::uuid_for_name(&lookup_name) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.message = Some(match result {
+                    Ok(Some(profile)) => {
+                        this.author_names.insert(profile.id.clone(), profile.name.clone());
+                        let contributor = this.add_as_contributor;
+                        this.edit_doc(cx, |doc| model::add_person(doc, contributor, Some(&profile.id), &profile.name, None).into_iter().collect());
+                        this.author_input.update(cx, |i, cx| i.set_content("", cx));
+                        (format!("Added {} ({})", profile.name, profile.id), false)
+                    }
+                    Ok(None) => (format!("No Minecraft account is called {name}"), true),
+                    Err(e) => (format!("Couldn't reach Mojang: {e}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fills in names for authors listed only by UUID.
+    fn lookup_author_names(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let meta = model::meta(editor.read(cx).doc());
+        let missing: Vec<String> = meta
+            .authors
+            .iter()
+            .chain(&meta.contributors)
+            .filter(|a| a.name.is_none())
+            .filter_map(|a| a.uuid.clone())
+            .filter(|u| !self.author_names.contains_key(u))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let task = cx.background_spawn(async move { missing.into_iter().filter_map(|u| mojang::name_for_uuid(&u).ok().flatten().map(|n| (u, n))).collect::<Vec<_>>() });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.author_names.extend(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_from = Mode::ALL.iter().position(|&m| m == self.mode);
+        self.mode = mode;
+        self.layers_open = false;
+        if let Some(map) = self.map() {
+            map.update(cx, |m, cx| {
+                m.set_tool(if mode == Mode::Prune { Tool::Prune } else { Tool::Select }, cx);
+                if mode == Mode::Prune {
+                    m.set_mode(ViewMode::Surface, cx);
+                } else {
+                    m.set_mode(view_mode(self.view), cx);
+                }
+            });
+        }
+        // Move focus to something the new mode shows, so keys and the mode
+        // shortcuts keep working once the old focused element is gone.
+        let focus = match mode {
+            Mode::Xml => self.editor().map(|e| e.read(cx).focus_handle.clone()),
+            Mode::Regions if self.view.is_3d() => self.viewport().map(|v| v.read(cx).focus.clone()),
+            _ => None,
+        };
+        window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
+        self.doc_changed(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        if let Some(v) = self.viewport() {
+            v.update(cx, |v, cx| v.set_look(if view == View::Schematic { Look::Schematic } else { Look::Render }, cx));
+        }
+        if let Some(m) = self.map() {
+            m.update(cx, |m, cx| m.set_mode(view_mode(view), cx));
+        }
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.editor() {
+            e.update(cx, |e, cx| e.undo(&Undo, window, cx));
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.editor() {
+            e.update(cx, |e, cx| e.redo(&Redo, window, cx));
+        }
+    }
+}
+
+fn view_mode(view: View) -> ViewMode {
+    match view {
+        View::Height => ViewMode::Height,
+        View::Chunks => ViewMode::Chunks,
+        _ => ViewMode::Surface,
+    }
+}
+
+/// The values shown in the eight bound fields for a shape, by field index.
+pub fn bound_values(shape: &Shape) -> [String; 8] {
+    let f = regions::format_num;
+    let e = String::new;
+    match *shape {
+        Shape::Cuboid { min, max } => [f(min[0]), f(min[1]), f(min[2]), f(max[0]), f(max[1]), f(max[2]), e(), e()],
+        Shape::Cylinder { base, radius, height } => [f(base[0]), f(base[1]), f(base[2]), f(radius), f(height), e(), e(), e()],
+        Shape::Sphere { origin, radius } => [f(origin[0]), f(origin[1]), f(origin[2]), f(radius), e(), e(), e(), e()],
+        Shape::Point(p) | Shape::Block(p) => [f(p[0]), f(p[1]), f(p[2]), e(), e(), e(), e(), e()],
+        Shape::Rectangle { min, max } => [f(min[0]), f(min[1]), f(max[0]), f(max[1]), e(), e(), e(), e()],
+        Shape::Circle { center, radius } => [f(center[0]), f(center[1]), f(radius), e(), e(), e(), e(), e()],
+    }
+}
+
+/// The shape with bound field `i` set to `v` (the inverse of [`bound_values`]).
+pub fn with_bound(shape: Shape, i: usize, v: f64) -> Shape {
+    match shape {
+        Shape::Cuboid { mut min, mut max } => {
+            if i < 3 {
+                min[i] = v;
+            } else if i < 6 {
+                max[i - 3] = v;
+            }
+            Shape::Cuboid { min, max }
+        }
+        Shape::Cylinder { mut base, mut radius, mut height } => {
+            match i {
+                0..=2 => base[i] = v,
+                3 => radius = v,
+                4 => height = v,
+                _ => {}
+            }
+            Shape::Cylinder { base, radius, height }
+        }
+        Shape::Sphere { mut origin, mut radius } => {
+            match i {
+                0..=2 => origin[i] = v,
+                3 => radius = v,
+                _ => {}
+            }
+            Shape::Sphere { origin, radius }
+        }
+        Shape::Point(mut p) => {
+            if i < 3 {
+                p[i] = v;
+            }
+            Shape::Point(p)
+        }
+        Shape::Block(mut p) => {
+            if i < 3 {
+                p[i] = v;
+            }
+            Shape::Block(p)
+        }
+        Shape::Rectangle { mut min, mut max } => {
+            match i {
+                0 | 1 => min[i] = v,
+                2 | 3 => max[i - 2] = v,
+                _ => {}
+            }
+            Shape::Rectangle { min, max }
+        }
+        Shape::Circle { mut center, mut radius } => {
+            match i {
+                0 | 1 => center[i] = v,
+                2 => radius = v,
+                _ => {}
+            }
+            Shape::Circle { center, radius }
+        }
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+// --- Shell -----------------------------------------------------------------
+
+impl Workspace {
+    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let narrow = f32::from(window.viewport_size().width) < 760.;
+        let Some(project) = self.project() else { return div() };
+        let editor = project.editor.clone();
+        let world_name = project.world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (name, dirty, problems, can_undo, can_redo) = match &editor {
+            Some(e) => {
+                let e = e.read(cx);
+                let m = model::meta(e.doc());
+                (m.name.unwrap_or_else(|| "Untitled".into()), e.dirty, Self::problems(e.doc()).len(), e.can_undo(), e.can_redo())
+            }
+            None => (world_name, false, 0, false, false),
+        };
+        let mode = self.mode;
+        let tab_w: f32 = if narrow { 56. } else { 104. };
+        let index = Mode::ALL.iter().position(|&m| m == mode).unwrap_or(0);
+        let from = self.tab_from.unwrap_or(index);
+        let tabs = Mode::ALL.iter().enumerate().map(|(i, &m)| {
+            let on = m == mode;
+            let tip = SharedString::from(format!("{} (⌘{})", m.label(), i + 1));
+            div()
+                .id(m.label())
+                .w(px(tab_w))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(on, |d| d.text_color(color(theme::INK)))
+                .when(!on, |d| d.text_color(color(theme::INK_2)).hover(|s| s.text_color(color(theme::INK))))
+                .active(|s| s.opacity(0.8))
+                .when(narrow, |d| d.text_size(px(12.)))
+                .child(if narrow { m.tiny_label() } else { m.short_label() })
+                .tooltip(move |_, cx| cx.new(|_| crate::viewport::Tooltip(tip.clone())).into())
+                .on_click(cx.listener(move |this, _, w, cx| this.set_mode(m, w, cx)))
+        });
+        // One underline shared by all tabs: it moves to the chosen one.
+        let underline = div().absolute().bottom_0().h(px(2.)).w(px(tab_w - 32.)).rounded_full().bg(color(theme::ACCENT)).with_animation(
+            SharedString::from(format!("tab-line-{from}-{index}")),
+            gpui::Animation::new(std::time::Duration::from_millis(crate::motion::MOVE_MS)).with_easing(crate::motion::ease_in_out),
+            move |d, t| d.left(px(crate::motion::lerp(from as f32, index as f32, t) * tab_w + 16.)),
+        );
+        let saved = self.pulse.as_deref() == Some("saved");
+        let status: gpui::AnyElement = if dirty {
+            div()
+                .id("dirty")
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(7.)).rounded_full().bg(color(theme::WARN)))
+                .tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Unsaved changes · ⌘S".into())).into())
+                .into_any_element()
+        } else if saved {
+            // Saved: the dot gives way to a tick, which pulses once.
+            div()
+                .relative()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::motion::icon_in(icon("check", 14.).text_color(color(theme::ACCENT)), SharedString::from(format!("saved-{}", self.seq))))
+                .child(div().absolute().left(px(5.)).top(px(5.)).size(px(6.)).child(crate::motion::pulse_ring(SharedString::from(format!("saved-ring-{}", self.seq)), color(theme::ACCENT), 6.)))
+                .into_any_element()
+        } else {
+            div().size(px(16.)).into_any_element()
+        };
+        div()
+            .h(px(44.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::S4))
+            .px(px(theme::S4))
+            .bg(color(theme::SURFACE))
+            .border_b_1()
+            .border_color(color(theme::HAIRLINE))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(theme::S2))
+                    .child(icon("logo", 18.).text_color(color(theme::ACCENT)))
+                    .when(!narrow, |d| d.child(div().font_family(theme::HEAD).font_weight(gpui::FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().child(name)))
+                    .child(status),
+            )
+            .child(div().relative().h_full().flex().children(tabs).child(underline))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(theme::S1))
+                    .when(problems > 0, |d| {
+                        d.child(
+                            div()
+                                .id("warnings")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px(px(theme::S2))
+                                .rounded(px(theme::R))
+                                .text_color(color(theme::WARN))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(theme::RAISED)))
+                                .child(icon("warning", 14.).text_color(color(theme::WARN)))
+                                .child(problems.to_string())
+                                .tooltip(move |_, cx| cx.new(|_| crate::viewport::Tooltip(plural(problems, "problem", "problems").into())).into())
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    if this.mode == Mode::Regions {
+                                        this.dock = DockTab::Problems;
+                                        cx.notify();
+                                    } else {
+                                        this.set_mode(Mode::Xml, w, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!narrow, |d| d.child(theme::icon_button("undo", "undo").when(!can_undo, |d| d.opacity(0.35)).tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Undo · ⌘Z".into())).into()).on_click(cx.listener(|this, _, w, cx| this.undo(&Undo, w, cx)))))
+                    .when(!narrow, |d| d.child(theme::icon_button("redo", "redo").when(!can_redo, |d| d.opacity(0.35)).tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Redo · ⇧⌘Z".into())).into()).on_click(cx.listener(|this, _, w, cx| this.redo(&Redo, w, cx)))))
+                    .when(!narrow && mode != Mode::Export, |d| d.child(div().w(px(theme::S2))))
+                    // One primary action per screen: Prune has its own, Export is this page.
+                    .when(!narrow && mode == Mode::Prune, |d| d.child(theme::button("export-map", "Export").on_click(cx.listener(|this, _, w, cx| this.set_mode(Mode::Export, w, cx)))))
+                    .when(!narrow && !matches!(mode, Mode::Prune | Mode::Export), |d| d.child(theme::primary_button("export-map", "Export").on_click(cx.listener(|this, _, w, cx| this.set_mode(Mode::Export, w, cx))))),
+            )
+    }
+
+    fn render_toast(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (text, err) = self.message.clone()?;
+        // A new message enters once; information leaves on its own after a few
+        // seconds, problems stay until dismissed.
+        if self.toast_shown.as_ref() != Some(&text) {
+            self.toast_shown = Some(text.clone());
+            self.toast_n += 1;
+            if !err {
+                let (n, shown) = (self.toast_n, text.clone());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.toast_n == n && this.message.as_ref().is_some_and(|(t, _)| *t == shown) {
+                            this.message = None;
+                            this.toast_shown = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let id = SharedString::from(format!("toast-{}", self.toast_n));
+        let toast = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::S2))
+            .pl(px(theme::S3))
+            .pr(px(theme::S1))
+            .py(px(theme::S1))
+            .rounded(px(theme::R))
+            .bg(color(theme::RAISED_2))
+            .border_1()
+            .border_color(color(theme::HAIRLINE_STRONG))
+            .shadow_lg()
+            .text_size(px(12.))
+            .child(icon(if err { "warning" } else { "check" }, 14.).text_color(color(if err { theme::ERR } else { theme::ACCENT })))
+            .child(div().max_w(px(420.)).text_color(color(theme::INK)).child(text))
+            .child(theme::icon_button("dismiss", "close").on_click(cx.listener(|this, _, _, cx| {
+                this.message = None;
+                this.toast_shown = None;
+                cx.notify();
+            })));
+        Some(div().absolute().bottom(px(theme::S4)).right(px(theme::S4)).child(crate::motion::enter(toast, id, 8.)).into_any_element())
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(color(theme::BG))
+            .text_color(color(theme::TEXT))
+            .text_size(px(13.))
+            .font_family(theme::SANS)
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::prompt_open))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::close))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(|this, _: &ShowPrune, w, cx| this.set_mode(Mode::Prune, w, cx)))
+            .on_action(cx.listener(|this, _: &ShowRegions, w, cx| this.set_mode(Mode::Regions, w, cx)))
+            .on_action(cx.listener(|this, _: &ShowMeta, w, cx| this.set_mode(Mode::Meta, w, cx)))
+            .on_action(cx.listener(|this, _: &ShowXml, w, cx| this.set_mode(Mode::Xml, w, cx)))
+            .on_action(cx.listener(|this, _: &ShowExport, w, cx| this.set_mode(Mode::Export, w, cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {
+                if let Some(p) = paths.paths().first() {
+                    if matches!(this.screen, Screen::Open(_)) {
+                        this.open_world(p.clone(), false, w, cx);
+                    } else {
+                        this.check(p.clone(), cx);
+                    }
+                }
+            }));
+
+        if !matches!(self.screen, Screen::Open(_)) {
+            let welcome = self.render_welcome(cx);
+            return root.child(welcome).children(self.render_toast(cx));
+        }
+        let top = self.render_top_bar(window, cx);
+        let body = match self.mode {
+            Mode::Regions => self.render_regions(window, cx),
+            Mode::Prune => self.render_prune(cx),
+            Mode::Meta => self.render_meta(window, cx),
+            Mode::Xml => self.render_xml(cx),
+            Mode::Export => self.render_export(cx),
+        };
+        root.child(top)
+            // Each page rises into place as its tab is chosen.
+            .child(div().flex_1().min_h(px(0.)).flex().child(crate::motion::enter(div().flex_1().min_w(px(0.)).flex().child(body), SharedString::from(format!("page-{:?}", self.mode)), 6.)))
+            .children(self.render_toast(cx))
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            // Scrubbing a kit amount follows the pointer anywhere in the window.
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
+                if this.kit_scrub.is_some() {
+                    this.scrub_to(f32::from(e.position.x), cx);
+                }
+                // Resizing map.xml: its left edge follows the pointer.
+                if let Some((start_x, start_w)) = this.xml_drag {
+                    let width = f32::from(w.viewport_size().width);
+                    this.xml_w = (start_w + start_x - f32::from(e.position.x)).clamp(320., (width - 420.).max(320.));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.xml_drag = None;
+                this.end_scrub(cx)
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_fields_round_trip() {
+        let shapes = [
+            Shape::Cuboid { min: [0., 1., 2.], max: [3., 4., 5.] },
+            Shape::Cylinder { base: [0.5, 10., 0.5], radius: 3., height: 4. },
+            Shape::Sphere { origin: [1., 2., 3.], radius: 5.5 },
+            Shape::Point([1.5, 64., -2.5]),
+        ];
+        for s in shapes {
+            let vals = bound_values(&s);
+            let mut rebuilt = s;
+            for (i, v) in vals.iter().enumerate() {
+                if let Ok(v) = v.parse::<f64>() {
+                    rebuilt = with_bound(rebuilt, i, v);
+                }
+            }
+            assert_eq!(rebuilt, s);
+        }
+        assert_eq!(with_bound(shapes[0], 4, 9.), Shape::Cuboid { min: [0., 1., 2.], max: [3., 9., 5.] });
+    }
+}

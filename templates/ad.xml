@@ -1,0 +1,92 @@
+<?xml version="1.0"?>
+<!-- Attack/Defend: one team attacks the objectives, the other defends them until time runs out. -->
+<map proto="1.5.1">
+<name>Untitled Attack/Defend Map</name>
+<version>1.0.0</version>
+<objective>Attackers: destroy the monuments before time runs out. Defenders: hold out.</objective>
+<gamemode>ad</gamemode>
+<authors>
+    <author uuid="00000000-0000-0000-0000-000000000000"/>
+</authors>
+<teams>
+    <team id="attackers" color="red" max="12" max-overfill="16">Attackers</team>
+    <team id="defenders" color="blue" max="12" max-overfill="16">Defenders</team>
+</teams>
+<kits>
+    <kit id="spawn-kit">
+        <clear/>
+        <item slot="0" unbreakable="true" material="stone sword"/>
+        <item slot="1" unbreakable="true" material="bow"/>
+        <item slot="2" unbreakable="true" material="iron pickaxe"/>
+        <item slot="3" unbreakable="true" material="iron axe"/>
+        <item slot="4" amount="64" material="wood"/>
+        <item slot="5" amount="32" material="stained glass" team-color="true"/>
+        <item slot="6" material="golden apple"/>
+        <item slot="28" amount="32" material="arrow"/>
+        <helmet unbreakable="true" team-color="true" material="leather helmet"/>
+        <chestplate unbreakable="true" team-color="true" material="leather chestplate"/>
+        <leggings unbreakable="true" team-color="true" material="leather leggings"/>
+        <boots unbreakable="true" team-color="true" material="leather boots"/>
+    </kit>
+</kits>
+<spawns>
+    <spawn team="attackers" kit="spawn-kit" yaw="-90">
+        <regions>
+            <point>-50.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <spawn team="defenders" kit="spawn-kit" yaw="90">
+        <regions>
+            <point>50.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <default yaw="0">
+        <regions>
+            <point>0.5,80,0.5</point>
+        </regions>
+    </default>
+</spawns>
+<filters>
+    <team id="only-attackers">attackers</team>
+    <team id="only-defenders">defenders</team>
+</filters>
+<regions>
+    <union id="spawns">
+        <cuboid id="attackers-spawn" min="-55,60,-5" max="-44,72,6"/>
+        <cuboid id="defenders-spawn" min="45,60,-5" max="56,72,6"/>
+    </union>
+    <apply enter="only-attackers" region="attackers-spawn" message="You may not enter the enemy spawn!"/>
+    <apply enter="only-defenders" region="defenders-spawn" message="You may not enter the enemy spawn!"/>
+    <apply block="never" region="spawns" message="You may not modify spawns!"/>
+</regions>
+<destroyables materials="obsidian" repairable="false">
+    <destroyable id="monument-a" name="Monument A" owner="defenders">
+        <region>
+            <cuboid min="0,64,-20" max="2,67,-18"/>
+        </region>
+    </destroyable>
+    <destroyable id="monument-b" name="Monument B" owner="defenders">
+        <region>
+            <cuboid min="0,64,18" max="2,67,20"/>
+        </region>
+    </destroyable>
+</destroyables>
+<time>10m</time>
+<hunger>
+    <depletion>off</depletion>
+</hunger>
+<itemremove>
+    <item>leather helmet</item>
+    <item>leather chestplate</item>
+    <item>leather leggings</item>
+    <item>leather boots</item>
+    <item>golden apple</item>
+    <item>arrow</item>
+</itemremove>
+<toolrepair>
+    <tool>stone sword</tool>
+    <tool>bow</tool>
+    <tool>iron pickaxe</tool>
+    <tool>iron axe</tool>
+</toolrepair>
+</map>

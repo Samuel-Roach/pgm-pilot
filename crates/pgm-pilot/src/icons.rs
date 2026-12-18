@@ -1,0 +1,89 @@
+//! Line icons from the design canvas, served to GPUI's `svg()` element.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString, Svg, prelude::*, px, svg};
+
+const ICONS: &[(&str, &str)] = &[
+    // The app's mark: a block with a plane cut through it (filled, not a line icon).
+    ("logo", r#"<path fill="black" stroke="none" fill-rule="evenodd" d="M12 2 21 7v10l-9 5-9-5V7ZM12.0 6.0C12.53 6.0 12.88 6.59 12.88 7.35L12.88 10.39L17.85 13.08L17.85 14.37L12.88 12.85L12.88 15.77L14.4 16.88L14.4 17.82L12.0 17.18L9.6 17.82L9.6 16.88L11.12 15.77L11.12 12.85L6.15 14.37L6.15 13.08L11.12 10.39L11.12 7.35C11.12 6.59 11.47 6.0 12.0 6.0Z"/>"#),
+    ("select", r#"<path d="M5 3l14 8-6 2-2 6z"/>"#),
+    ("cuboid", r#"<path d="M12 3 4 7v10l8 4 8-4V7zM4 7l8 4 8-4M12 11v10"/>"#),
+    ("cylinder", r#"<path d="M5 6a7 3 0 1 0 14 0a7 3 0 1 0-14 0M5 6v12a7 3 0 0 0 14 0V6"/>"#),
+    ("sphere", r#"<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12a9 3 0 0 0 18 0"/>"#),
+    ("rectangle", r#"<path d="M3 9l9-5 9 5-9 5zM3 9v2l9 5 9-5V9"/>"#),
+    ("circle", r#"<path d="M3 11a9 4.5 0 1 0 18 0a9 4.5 0 1 0-18 0M3 11v2a9 4.5 0 0 0 18 0v-2"/>"#),
+    ("block", r#"<path d="M12 4 6 7v7l6 3 6-3V7zM6 7l6 3 6-3M12 10v7"/>"#),
+    ("eye", r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/>"#),
+    ("eye-off", r#"<path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3 3.9M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7a9.8 9.8 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2"/>"#),
+    ("tag", r#"<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9zM7.5 7.5h.01"/>"#),
+    ("tag-selected", r#"<path d="M2 9V3a1 1 0 0 1 1-1h6l7 7-7 7zM5.5 5.5h.01M13.5 13l7.5 3-3.2 1.3-1.3 3.2z"/>"#),
+    ("tag-off", r#"<path d="M3 3l18 18M3 12V4M8 3h4l9 9-3.5 3.5M15 18l-3 3-9-9"/>"#),
+    ("point", r#"<path d="M12 21s-6-6-6-11a6 6 0 0 1 12 0c0 5-6 11-6 11zM12 10h.01"/>"#),
+    ("mirror", r#"<path d="M12 3v18M8 7 3 12l5 5M16 7l5 5-5 5"/>"#),
+    ("yslice", r#"<path d="M3 8h18M3 16h18M7 4v16"/>"#),
+    ("undo", r#"<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>"#),
+    ("redo", r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/>"#),
+    ("warning", r#"<path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/>"#),
+    ("folder", r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13l3-3 3 3"/>"#),
+    ("layers", r#"<path d="m12 3 9 5-9 5-9-5zM3 13l9 5 9-5"/>"#),
+    ("lock", r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#),
+    ("upload", r#"<path d="M12 16V4M7 9l5-5 5 5M4 20h16"/>"#),
+    ("frame", r#"<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>"#),
+    ("chevron", r#"<path d="m9 6 6 6-6 6"/>"#),
+    ("trash", r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#),
+    ("plus", r#"<path d="M12 5v14M5 12h14"/>"#),
+    ("minus", r#"<path d="M5 12h14"/>"#),
+    ("close", r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
+    ("check", r#"<path d="m5 12 5 5 9-10"/>"#),
+    ("code", r#"<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>"#),
+    ("panel-right", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#),
+    ("menu", r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#),
+    ("info", r#"<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 11v6M12 7.5v.5"/>"#),
+    ("settings", r#"<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><path d="M14 5v4h4V5zM8 15v4h4v-4z"/>"#),
+    ("user", r#"<path d="M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 21a8 8 0 0 1 16 0"/>"#),
+    ("link", r#"<path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/>"#),
+    ("search", r#"<path d="M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M16 16l4 4"/>"#),
+    ("save", r#"<path d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6"/>"#),
+    // Item kinds, for the kit inventory.
+    ("i-sword", r#"<path d="M19 4l-1 4-9 9-3-3 9-9zM7 15l-3 3M5 13l6 6M4 20l2-2"/>"#),
+    ("i-bow", r#"<path d="M6 4c8 0 14 6 14 14M6 4l14 14M4 6l2-2M18 20l2-2"/>"#),
+    ("i-pick", r#"<path d="M4 8c4-4 12-4 16 0M12 6l-7 14M10 10l4 2"/>"#),
+    ("i-axe", r#"<path d="M14 4 5 20M13 6c3-1 6 1 6 5l-5-1z"/>"#),
+    ("i-shovel", r#"<path d="M15 9 5 19M14 4l6 6-3 3-6-6zM4 18l2 2"/>"#),
+    ("i-arrow", r#"<path d="M5 19 19 5M14 5h5v5M5 19l1-4M5 19l4-1"/>"#),
+    ("i-food", r#"<path d="M12 8c-4-2-8 1-7 6s4 7 7 6c3 1 6-1 7-6s-3-8-7-6zM12 8c0-2 1-4 3-4"/>"#),
+    ("i-block", r#"<path d="M12 3 4 7v10l8 4 8-4V7zM4 7l8 4 8-4M12 11v10"/>"#),
+    ("i-potion", r#"<path d="M10 3h4M10 3v5l-5 8a3 3 0 0 0 3 5h8a3 3 0 0 0 3-5l-5-8V3M7 14h10"/>"#),
+    ("i-helmet", r#"<path d="M4 15V11a8 8 0 0 1 16 0v4h-5v-3H9v3z"/>"#),
+    ("i-chest", r#"<path d="M8 3 4 6v6h3v9h10v-9h3V6l-4-3c-1 2-3 3-4 3s-3-1-4-3z"/>"#),
+    ("i-legs", r#"<path d="M6 3h12v6l-1 12h-4l-1-9-1 9H7L6 9z"/>"#),
+    ("i-boots", r#"<path d="M5 4h5v9l9 3v4H5zM5 16h14"/>"#),
+    ("i-shield", r#"<path d="M12 3 5 6v6c0 4 3 7 7 9 4-2 7-5 7-9V6z"/>"#),
+    ("i-item", r#"<path d="M6 6h12v12H6z"/>"#),
+];
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let Some(name) = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg")) else { return Ok(None) };
+        Ok(ICONS.iter().find(|(n, _)| *n == name).map(|(_, body)| {
+            let doc = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
+            );
+            Cow::Owned(doc.into_bytes())
+        }))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(ICONS.iter().filter(|_| path.is_empty() || path == "icons").map(|(n, _)| SharedString::from(format!("icons/{n}.svg"))).collect())
+    }
+}
+
+/// An icon in the soft text colour. GPUI's `svg()` paints only with a text
+/// colour set on the svg itself (it doesn't inherit one), so call
+/// `.text_color(..)` on the result to recolour it.
+pub fn icon(name: &'static str, size: f32) -> Svg {
+    svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(crate::theme::color(crate::theme::SOFT))
+}

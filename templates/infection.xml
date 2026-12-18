@@ -1,0 +1,67 @@
+<?xml version="1.0"?>
+<!-- Infection: humans who die respawn as infected. The humans win if anyone survives the time limit. -->
+<map proto="1.5.1">
+<name>Untitled Infection Map</name>
+<version>1.0.0</version>
+<objective>Humans: survive. Infected: infect every human.</objective>
+<gamemode>infection</gamemode>
+<authors>
+    <author uuid="00000000-0000-0000-0000-000000000000"/>
+</authors>
+<teams>
+    <team id="infected-team" color="dark green" plural="true" min="1" max="5">Infected</team>
+    <team id="human-team" color="yellow" plural="true" min="1" max="40">Humans</team>
+</teams>
+<kits>
+    <kit id="human-kit">
+        <clear/>
+        <item slot="0" unbreakable="true" material="iron sword"/>
+    </kit>
+    <kit id="infected-kit">
+        <clear/>
+        <item slot="0" unbreakable="true" material="stone sword"/>
+        <helmet material="skull" damage="2"/>
+    </kit>
+    <kit id="infect-kit" force="true">
+        <team-switch team="infected-team"/>
+    </kit>
+</kits>
+<filters>
+    <team id="only-infected">infected-team</team>
+    <team id="only-human">human-team</team>
+    <time id="after-30s">30s</time>
+</filters>
+<spawns>
+    <spawn team="human-team" kit="human-kit">
+        <regions>
+            <point>0.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <spawn team="human-team" kit="infect-kit" filter="after-30s">
+        <regions>
+            <point>0.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <spawn team="infected-team" kit="infected-kit">
+        <regions>
+            <point>40.5,64,0.5</point>
+        </regions>
+    </spawn>
+    <default yaw="0">
+        <regions>
+            <point>0.5,80,0.5</point>
+        </regions>
+    </default>
+</spawns>
+<blitz filter="never" join-filter="always"/>
+<time>8m</time>
+<hunger>
+    <depletion>off</depletion>
+</hunger>
+<itemremove>
+    <item>leather helmet</item>
+    <item>leather chestplate</item>
+    <item>leather leggings</item>
+    <item>leather boots</item>
+</itemremove>
+</map>
