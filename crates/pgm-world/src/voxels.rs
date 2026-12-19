@@ -33,7 +33,7 @@ pub fn render_kind(name: &str) -> RenderKind {
     if matches!(n, "air" | "cave_air" | "void_air" | "barrier" | "structure_void" | "light" | "moving_piston" | "piston_extension") {
         return RenderKind::Invisible;
     }
-    if n.contains("water") || n.contains("lava") || n == "bubble_column" {
+    if (n.contains("water") || n.contains("lava") || n == "bubble_column") && !n.contains("lily") {
         return RenderKind::Liquid;
     }
     const THIN: &[&str] = &[
@@ -89,6 +89,9 @@ pub struct Voxels {
     pub chunks: BTreeMap<(i32, i32), VoxelChunk>,
     /// Palette: index 0 is air.
     pub names: Vec<String>,
+    /// Each palette entry's block state, "facing=north,half=top" (sorted),
+    /// from modern worlds; empty for 1.8 worlds, where it's worked out from neighbours.
+    pub props: Vec<String>,
     pub colors: Vec<[u8; 3]>,
     pub kinds: Vec<RenderKind>,
     pub failures: Vec<(i32, i32, String)>,
@@ -156,17 +159,20 @@ impl Voxels {
 
 struct Palette {
     names: Vec<String>,
-    lookup: HashMap<String, u16>,
+    props: Vec<String>,
+    lookup: HashMap<(String, String), u16>,
 }
 
 impl Palette {
-    fn intern(&mut self, name: String) -> u16 {
-        if let Some(&i) = self.lookup.get(&name) {
+    fn intern(&mut self, name: String, props: String) -> u16 {
+        let key = (name, props);
+        if let Some(&i) = self.lookup.get(&key) {
             return i;
         }
         let i = self.names.len() as u16;
-        self.lookup.insert(name.clone(), i);
-        self.names.push(name);
+        self.names.push(key.0.clone());
+        self.props.push(key.1.clone());
+        self.lookup.insert(key, i);
         i
     }
 }
@@ -176,7 +182,7 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
     let Some((dimension, dir)) = find_region_dir(world) else {
         bail!("{} has no region, DIM-1/region or DIM1/region folder", world.display());
     };
-    let mut palette = Palette { names: vec!["air".into()], lookup: HashMap::from([("air".to_string(), 0)]) };
+    let mut palette = Palette { names: vec!["air".into()], props: vec![String::new()], lookup: HashMap::from([(("air".to_string(), String::new()), 0)]) };
     // Sections keyed by absolute section index (y / 16), sorted out at the end.
     let mut raw: HashMap<(i32, i32), Vec<(i32, Section)>> = HashMap::new();
     let mut failures = Vec::new();
@@ -217,7 +223,7 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
                                 }
                                 let idx = *legacy_ids.entry((b.id, b.data)).or_insert_with(|| {
                                     // Modern names, so colours and textures are found the same way for every version.
-                                    palette.intern(b.modern_name())
+                                    palette.intern(b.modern_name(), String::new())
                                 });
                                 out[y << 8 | z << 4 | x] = idx;
                                 any = true;
@@ -263,7 +269,8 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
                                         let half = if desc.contains("type=double") { "double" } else if desc.contains("type=top") { "top" } else { "bottom" };
                                         key = format!("{key}_{half}");
                                     }
-                                    palette.intern(key)
+                                    let props = block.encoded_description().split_once('|').map(|(_, p)| p.to_string()).unwrap_or_default();
+                                    palette.intern(key, props)
                                 });
                                 if idx != 0 {
                                     out[(y as usize) << 8 | z << 4 | x] = idx;
@@ -298,6 +305,7 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
     v.colors = palette.names.iter().map(|n| block_color(n)).collect();
     v.kinds = palette.names.iter().map(|n| render_kind(n)).collect();
     v.names = palette.names;
+    v.props = palette.props;
     Ok(v)
 }
 

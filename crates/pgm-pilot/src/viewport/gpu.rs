@@ -34,7 +34,7 @@ struct U {
     fog_color: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var samp: sampler;
 
 struct VsOut {
@@ -43,16 +43,18 @@ struct VsOut {
     @location(1) world: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) @interpolate(flat) layer: u32,
 };
 
 @vertex
-fn vs(@location(0) p: vec3<f32>, @location(1) c: vec4<f32>, @location(2) uv: vec2<f32>, @location(3) tint: vec4<f32>) -> VsOut {
+fn vs(@location(0) p: vec3<f32>, @location(1) c: vec4<f32>, @location(2) uv: vec2<f32>, @location(3) tint: vec4<f32>, @location(4) layer: u32) -> VsOut {
     var o: VsOut;
     o.pos = u.view_proj * vec4<f32>(p, 1.0);
     o.color = c;
     o.world = p;
     o.uv = uv;
     o.tint = tint;
+    o.layer = layer;
     return o;
 }
 
@@ -72,15 +74,30 @@ fn shade(in: VsOut, t: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
     // Sampled before any branch, as WGSL requires.
-    let t = textureSample(atlas, samp, max(in.uv, vec2<f32>(0.0)));
+    let t = textureSample(atlas, samp, max(in.uv, vec2<f32>(0.0)), in.layer);
     if (in.world.y > u.params.x + 0.001) {
         discard;
     }
-    // Cut-out textures: leaves, glass, plants.
-    if (u.params.w < 0.5 && in.uv.x >= 0.0 && t.a < 0.4) {
+    // Cut-out textures: leaves, glass, ladders, plants.
+    if (in.uv.x >= 0.0 && t.a < 0.5) {
         discard;
     }
     return shade(in, t);
+}
+
+// Stained glass, ice and water, blended over what's behind.
+@fragment
+fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(atlas, samp, max(in.uv, vec2<f32>(0.0)), in.layer);
+    if (in.world.y > u.params.x + 0.001 || t.a < 0.02) {
+        discard;
+    }
+    let c = shade(in, t);
+    var a = t.a;
+    if (u.params.w > 0.5) {
+        a = 0.45;
+    }
+    return vec4<f32>(c.rgb, a);
 }
 
 @fragment
@@ -89,11 +106,13 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// A square RGBA texture with the given mip levels.
-fn atlas_view(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, levels: &[Vec<u8>]) -> wgpu::TextureView {
+/// A texture array of 16 px layers with the given mip levels (each level's
+/// layers one after another). Separate layers can't bleed into each other.
+fn atlas_view(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, layers: u32, levels: &[Vec<u8>]) -> wgpu::TextureView {
+    let layers = layers.max(1);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("atlas"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        label: Some("block textures"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers },
         mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -104,14 +123,15 @@ fn atlas_view(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, levels: &[V
     });
     for (i, data) in levels.iter().enumerate() {
         let s = (size >> i).max(1);
+        let bytes = (4 * s * s * layers) as usize;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: i as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            data,
+            &data[..bytes.min(data.len())],
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * s), rows_per_image: Some(s) },
-            wgpu::Extent3d { width: s, height: s, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: s, height: s, depth_or_array_layers: layers },
         );
     }
-    tex.create_view(&Default::default())
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
 fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniforms: &wgpu::Buffer, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -138,14 +158,18 @@ struct Target {
 
 struct Terrain {
     vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    indices: Option<wgpu::Buffer>,
     count: u32,
+    translucent: Option<wgpu::Buffer>,
+    translucent_count: u32,
 }
 
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     terrain_pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
+    max_layers: u32,
     overlay_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
@@ -168,9 +192,11 @@ impl Gpu {
         }))
         .map_err(|e| anyhow!("no GPU adapter: {e}"))?;
         let adapter_name = adapter.get_info().name;
+        let max_layers = adapter.limits().max_texture_array_layers;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pgm-pilot 3D"),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            // As many texture layers as the GPU allows: one per block texture.
+            required_limits: wgpu::Limits { max_texture_array_layers: adapter.limits().max_texture_array_layers, ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()) },
             ..Default::default()
         }))
         .context("creating the GPU device")?;
@@ -188,7 +214,7 @@ impl Gpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
@@ -208,14 +234,14 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let white = atlas_view(&device, &queue, 1, &[vec![255; 4]]);
+        let white = atlas_view(&device, &queue, 1, 1, &[vec![255; 4]]);
         let bind_group = bind(&device, &bgl, &uniforms, &white, &sampler);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
 
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x2, 3 => Unorm8x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x2, 3 => Unorm8x4, 4 => Uint32],
         };
         let pipeline = |label: &str, fs: &str, topology: wgpu::PrimitiveTopology, blend: bool, depth_write: bool, cull: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -246,25 +272,35 @@ impl Gpu {
             })
         };
         let terrain_pipeline = pipeline("terrain", "fs_terrain", wgpu::PrimitiveTopology::TriangleList, false, true, true);
+        let translucent_pipeline = pipeline("translucent", "fs_translucent", wgpu::PrimitiveTopology::TriangleList, true, false, true);
         let overlay_pipeline = pipeline("overlay", "fs_overlay", wgpu::PrimitiveTopology::TriangleList, true, false, false);
         let line_pipeline = pipeline("lines", "fs_overlay", wgpu::PrimitiveTopology::LineList, true, false, false);
-        Ok(Gpu { device, queue, terrain_pipeline, overlay_pipeline, line_pipeline, uniforms, bind_group, bind_layout: bgl, sampler, terrain: None, target: None, adapter_name })
+        Ok(Gpu { device, queue, terrain_pipeline, translucent_pipeline, max_layers, overlay_pipeline, line_pipeline, uniforms, bind_group, bind_layout: bgl, sampler, terrain: None, target: None, adapter_name })
     }
 
     /// Uses `atlas` for textured faces from now on.
     pub fn set_atlas(&mut self, atlas: &crate::block_textures::BlockTextures) {
-        let view = atlas_view(&self.device, &self.queue, atlas.size(), &atlas.levels);
+        // Past the GPU's limit, later textures show the first layer.
+        let view = atlas_view(&self.device, &self.queue, crate::block_textures::TILE, atlas.layers.min(self.max_layers), &atlas.levels);
         self.bind_group = bind(&self.device, &self.bind_layout, &self.uniforms, &view, &self.sampler);
     }
 
-    pub fn upload_terrain(&mut self, vertices: &[Vertex], indices: &[u32]) {
-        if indices.is_empty() {
+    pub fn upload_terrain(&mut self, vertices: &[Vertex], indices: &[u32], translucent: &[u32]) {
+        if indices.is_empty() && translucent.is_empty() {
             self.terrain = None;
             return;
         }
         let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain vertices"), contents: bytemuck::cast_slice(vertices), usage: wgpu::BufferUsages::VERTEX });
-        let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain indices"), contents: bytemuck::cast_slice(indices), usage: wgpu::BufferUsages::INDEX });
-        self.terrain = Some(Terrain { vertices: vb, indices: ib, count: indices.len() as u32 });
+        let index = |label: &str, list: &[u32]| {
+            (!list.is_empty()).then(|| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(list), usage: wgpu::BufferUsages::INDEX }))
+        };
+        self.terrain = Some(Terrain {
+            vertices: vb,
+            indices: index("terrain indices", indices),
+            count: indices.len() as u32,
+            translucent: index("translucent indices", translucent),
+            translucent_count: translucent.len() as u32,
+        });
     }
 
     fn target(&mut self, w: u32, h: u32) -> &Target {
@@ -334,15 +370,26 @@ impl Gpu {
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
             if let Some(terrain) = &self.terrain {
-                pass.set_pipeline(&self.terrain_pipeline);
-                pass.set_vertex_buffer(0, terrain.vertices.slice(..));
-                pass.set_index_buffer(terrain.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..terrain.count, 0, 0..1);
+                if let Some(ib) = &terrain.indices {
+                    pass.set_pipeline(&self.terrain_pipeline);
+                    pass.set_vertex_buffer(0, terrain.vertices.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..terrain.count, 0, 0..1);
+                }
             }
             if let Some(buf) = &line_buf {
                 pass.set_pipeline(&self.line_pipeline);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..lines.len() as u32, 0..1);
+            }
+            // Blended terrain after everything solid, so what's behind shows through.
+            if let Some(terrain) = &self.terrain {
+                if let Some(ib) = &terrain.translucent {
+                    pass.set_pipeline(&self.translucent_pipeline);
+                    pass.set_vertex_buffer(0, terrain.vertices.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..terrain.translucent_count, 0, 0..1);
+                }
             }
             if let Some(buf) = &overlay_buf {
                 pass.set_pipeline(&self.overlay_pipeline);

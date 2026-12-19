@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{AnimationExt, SharedString, 
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, PathPromptOptions, Subscription, Window, actions, div,
+    App, Context, Entity, FocusHandle, Focusable, MouseButton, PathPromptOptions, Subscription, Window, actions, div,
     prelude::*, px,
 };
 use pgm_world::topdown::{TopDown, render_top_down};
@@ -167,6 +167,8 @@ pub struct Workspace {
     pub add_as_contributor: bool,
     /// The order people are listed in Map info, by UUID or name.
     pub people_order: Vec<String>,
+    /// The month the created-date calendar shows.
+    pub date_month: (i32, u32),
     pub outline_filter: Entity<LineInput>,
     pub export_dest: Entity<LineInput>,
     pub rename: Entity<LineInput>,
@@ -210,6 +212,8 @@ pub struct Workspace {
     pub xml_anim: usize,
     /// The message the toast last showed, and a count of messages shown.
     pub toast_shown: Option<String>,
+    /// Set by the tab strip: shows a world that's already open in another tab.
+    pub already_open: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) -> bool>>,
     /// Width of field names in module forms; narrower in the region inspector.
     pub field_label_w: f32,
     pub toast_n: usize,
@@ -277,7 +281,7 @@ pub fn check_world(path: &Path) -> WorldCheck {
 
 impl Workspace {
     pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let meta_inputs = ["name", "version", "objective", "created"]
+        let meta_inputs = ["name", "version", "objective"]
             .into_iter()
             .map(|tag| (tag, input(if tag == "created" { "YYYY-MM-DD" } else { tag }, tag == "created", cx, move |this, text, _, cx| this.edit_doc(cx, |doc| model::set_header_text(doc, tag, text.trim()).into_iter().collect()))))
             .collect();
@@ -287,6 +291,10 @@ impl Workspace {
         let outline_filter = input("Filter regions, teams, kits…", false, cx, |_, _, _, cx| cx.notify());
         let export_dest = input("Export folder", true, cx, |_, _, _, cx| cx.notify());
         let rename = input("new id", true, cx, |this, text, _, cx| this.do_rename(text, cx));
+        // These run an action, so they wait for Enter rather than saving on blur.
+        for i in [&author_input, &outline_filter, &export_dest, &rename] {
+            i.update(cx, |i, _| i.commit_on_blur = false);
+        }
         let mut this = Workspace {
             focus: cx.focus_handle(),
             screen: Screen::Welcome(None),
@@ -303,6 +311,7 @@ impl Workspace {
             author_input,
             add_as_contributor: false,
             people_order: Vec::new(),
+            date_month: { let (y, m, _) = crate::dates::today(); (y, m) },
             outline_filter,
             export_dest,
             rename,
@@ -324,6 +333,7 @@ impl Workspace {
             pulse: None,
             xml_open: false,
             toast_shown: None,
+            already_open: None,
             field_label_w: 120.,
             toast_n: 0,
             xml_w: 480.,
@@ -380,6 +390,11 @@ impl Workspace {
 
     pub fn open_world(&mut self, path: PathBuf, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+        if let Some(already_open) = self.already_open.clone() {
+            if already_open(&path, window, cx) {
+                return;
+            }
+        }
         self.screen = Screen::Loading(path.clone());
         self.message = None;
         self.start_fresh = fresh;
@@ -468,6 +483,10 @@ impl Workspace {
         if let Ok(section) = std::env::var("PGM_PILOT_SECTION") {
             self.meta_section = section;
         }
+        // PGM_PILOT_POPUP=created opens a dropdown, for checking its layout.
+        if let Ok(p) = std::env::var("PGM_PILOT_POPUP") {
+            self.module_popup = Some(p);
+        }
         if let Ok(rows) = std::env::var("PGM_PILOT_TOGGLE") {
             self.module_toggled.extend(rows.split(',').map(str::to_string));
         }
@@ -511,10 +530,15 @@ impl Workspace {
             project.world.file_name().map(|n| n.to_string_lossy().replace('_', " ")).unwrap_or_default()
         });
         let doc = Document::parse(t.xml);
-        let text = match model::set_header_text(&doc, "name", &name) {
+        let mut text = match model::set_header_text(&doc, "name", &name) {
             Some(edit) => pgm_xml::apply_edits(t.xml, &[edit]),
             None => t.xml.to_string(),
         };
+        // A new map was created today.
+        let doc = Document::parse(&text);
+        if let Some(edit) = model::set_header_text(&doc, "created", &crate::dates::format(crate::dates::today())) {
+            text = pgm_xml::apply_edits(&text, &[edit]);
+        }
         self.attach_editor(text, true, window, cx);
         self.message = Some((format!("Started from the {} template. Replace its placeholder regions by drawing your own, then save with ⌘S.", t.name), false));
         cx.notify();
@@ -534,15 +558,30 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn close(&mut self, _: &CloseWorld, _: &mut Window, cx: &mut Context<Self>) {
-        self.screen = Screen::Welcome(None);
-        self._subs.clear();
-        self._editor_sub = None;
-        self.message = None;
-        cx.notify();
+    // --- Accessors -----------------------------------------------------------
+
+    /// The world this tab has open, or is opening.
+    pub fn world(&self) -> Option<&Path> {
+        match &self.screen {
+            Screen::Open(p) => Some(&p.world),
+            Screen::Loading(p) => Some(p),
+            Screen::Welcome(_) => None,
+        }
     }
 
-    // --- Accessors -----------------------------------------------------------
+    /// The tab's name: the map's name once it has a map.xml, else the folder's.
+    pub fn tab_title(&self, cx: &App) -> String {
+        let folder = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match &self.screen {
+            Screen::Open(p) => p.editor.as_ref().and_then(|e| model::meta(e.read(cx).doc()).name).unwrap_or_else(|| folder(&p.world)),
+            Screen::Loading(p) => folder(p),
+            Screen::Welcome(_) => "Open a world".into(),
+        }
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.project().and_then(|p| p.editor.as_ref()).is_some_and(|e| e.read(cx).dirty)
+    }
 
     pub fn project(&self) -> Option<&Project> {
         match &self.screen {
@@ -1186,7 +1225,7 @@ impl Workspace {
         let Some(project) = self.project() else { return div() };
         let editor = project.editor.clone();
         let world_name = project.world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (name, dirty, problems, can_undo, can_redo) = match &editor {
+        let (_name, dirty, problems, can_undo, can_redo) = match &editor {
             Some(e) => {
                 let e = e.read(cx);
                 let m = model::meta(e.doc());
@@ -1266,7 +1305,6 @@ impl Workspace {
                     .items_center()
                     .gap(px(theme::S2))
                     .child(icon("logo", 18.).text_color(color(theme::ACCENT)))
-                    .when(!narrow, |d| d.child(div().font_family(theme::HEAD).font_weight(gpui::FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().child(name)))
                     .child(status),
             )
             .child(div().relative().h_full().flex().children(tabs).child(underline))
@@ -1372,9 +1410,7 @@ impl Render for Workspace {
             .font_family(theme::SANS)
             .key_context("Workspace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::prompt_open))
             .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::close))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(|this, _: &ShowPrune, w, cx| this.set_mode(Mode::Prune, w, cx)))
@@ -1382,15 +1418,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowMeta, w, cx| this.set_mode(Mode::Meta, w, cx)))
             .on_action(cx.listener(|this, _: &ShowXml, w, cx| this.set_mode(Mode::Xml, w, cx)))
             .on_action(cx.listener(|this, _: &ShowExport, w, cx| this.set_mode(Mode::Export, w, cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {
-                if let Some(p) = paths.paths().first() {
-                    if matches!(this.screen, Screen::Open(_)) {
-                        this.open_world(p.clone(), false, w, cx);
-                    } else {
-                        this.check(p.clone(), cx);
-                    }
-                }
-            }));
+            ;
 
         if !matches!(self.screen, Screen::Open(_)) {
             let welcome = self.render_welcome(cx);
@@ -1431,6 +1459,18 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_template_takes_a_created_date() {
+        for t in TEMPLATES {
+            let doc = Document::parse(t.xml);
+            let edit = model::set_header_text(&doc, "created", "2026-12-19").unwrap_or_else(|| panic!("{} can't take a date", t.name));
+            let out = pgm_xml::apply_edits(t.xml, &[edit]);
+            let doc = Document::parse(&out);
+            assert!(!doc.has_errors(), "{}", t.name);
+            assert_eq!(model::meta(&doc).created.as_deref(), Some("2026-12-19"), "{}", t.name);
+        }
+    }
 
     #[test]
     fn bound_fields_round_trip() {

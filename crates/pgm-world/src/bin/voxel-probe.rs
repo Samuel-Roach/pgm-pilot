@@ -29,6 +29,27 @@ fn main() {
                 println!("  kinds invisible/thin/opaque/see-through/liquid: {kinds:?}");
                 let thin: Vec<_> = v.names.iter().filter(|n| pgm_world::voxels::render_kind(n) == RenderKind::Thin).take(30).collect();
                 println!("  thin: {thin:?}");
+                // PROBE_FIND=glass,ladder prints where each first appears.
+                if let Ok(find) = std::env::var("PROBE_FIND") {
+                    for want in find.split(',') {
+                        let ids: Vec<u16> = v.names.iter().enumerate().filter(|(_, n)| n.contains(want)).map(|(i, _)| i as u16).collect();
+                        let mut hits = Vec::new();
+                        'outer: for (&(cx, cz), chunk) in &v.chunks {
+                            for (si, s) in chunk.sections.iter().enumerate() {
+                                let Some(s) = s else { continue };
+                                for (i, b) in s.iter().enumerate() {
+                                    if ids.contains(b) {
+                                        hits.push((cx * 16 + (i & 15) as i32, v.min_y + si as i32 * 16 + (i >> 8) as i32, cz * 16 + ((i >> 4) & 15) as i32, v.names[*b as usize].clone(), v.props[*b as usize].clone()));
+                                        if hits.len() >= 3 {
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        println!("  {want}: {hits:?}");
+                    }
+                }
             }
             Err(e) => println!("{arg}: {e:#}"),
         }

@@ -276,7 +276,7 @@ impl Viewport {
         Viewport {
             voxels,
             gpu: None,
-            mesh_faces: mesh.indices.len() / 6,
+            mesh_faces: (mesh.indices.len() + mesh.translucent.len()) / 6,
             mesh: Some(mesh),
             camera: Camera::new(),
             preset: Preset::Free,
@@ -803,7 +803,7 @@ impl Viewport {
         let (tris, lines) = self.overlay_geometry();
         let Some(Ok(gpu)) = &mut self.gpu else { return None };
         if let Some(mesh) = self.mesh.take() {
-            gpu.upload_terrain(&mesh.vertices, &mesh.indices);
+            gpu.upload_terrain(&mesh.vertices, &mesh.indices, &mesh.translucent);
             if let Some(atlas) = &mesh.atlas {
                 gpu.set_atlas(atlas);
             }
@@ -1154,6 +1154,11 @@ impl Element for ViewportElement {
                 let (a, b) = view.world_box();
                 view.camera.frame(a, b);
                 view.fitted = true;
+                // PGM_PILOT_CAMERA=x,y,z,yaw,pitch,distance places the camera, for checking renders.
+                if let Some(c) = std::env::var("PGM_PILOT_CAMERA").ok().map(|v| v.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|c| c.len() == 6) {
+                    view.camera.target = Vec3::new(c[0], c[1], c[2]);
+                    (view.camera.yaw, view.camera.pitch, view.camera.distance) = (c[3], c[4], c[5]);
+                }
             }
             view.render_frame(bounds, window)
         });

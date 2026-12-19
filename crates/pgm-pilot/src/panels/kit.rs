@@ -755,6 +755,8 @@ impl Workspace {
                 i.update(cx, |i, cx| i.set_content("", cx));
             }
         });
+        // Adding waits for Enter: a half-typed name shouldn't be added on blur.
+        add.update(cx, |i, _| i.commit_on_blur = false);
         rows = rows.child(div().flex().items_start().gap(px(theme::S3)).pt(px(theme::S2)).child(div().w(px(120.)).flex_none().pt(px(6.)).text_color(color(theme::INK_2)).child("Enchantments")).child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(theme::S1)).child(ench).child(add)));
 
         // Anything else set on it, as ordinary fields.

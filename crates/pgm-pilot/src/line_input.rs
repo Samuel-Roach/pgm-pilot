@@ -23,8 +23,16 @@ pub struct LineInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// How far long text is scrolled left so the cursor stays in view.
     scroll_x: Pixels,
-    /// Called after Enter, outside this input's update, with the text.
+    /// Called after Enter, outside this input's update, with the text, and
+    /// when focus leaves with the text changed (unless `commit_on_blur` is off).
     pub on_submit: Option<std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    /// Fields that edit a value save when you click or tab away; inputs that
+    /// run an action (add a player, search) wait for Enter.
+    pub commit_on_blur: bool,
+    /// The text as last saved or shown from the map, to tell if it changed.
+    committed: String,
+    had_focus: bool,
+    blur_sub: Option<gpui::Subscription>,
     /// Monospaced text, for ids and coordinates.
     pub mono: bool,
 }
@@ -41,12 +49,17 @@ impl LineInput {
             last_bounds: None,
             scroll_x: px(0.),
             on_submit: None,
+            commit_on_blur: true,
+            committed: String::new(),
+            had_focus: false,
+            blur_sub: None,
             mono: false,
         }
     }
 
     pub fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
         self.content = text.to_string();
+        self.committed = self.content.clone();
         self.selected = 0..self.content.len();
         self.marked = None;
         cx.notify();
@@ -93,6 +106,11 @@ impl LineInput {
         cx.notify();
     }
     fn submit(&mut self, _: &InputSubmit, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(window, cx);
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.committed = self.content.clone();
         if let Some(f) = self.on_submit.clone() {
             let text = self.content.clone();
             window.defer(cx, move |window, cx| f(text, window, cx));
@@ -101,7 +119,15 @@ impl LineInput {
 
     /// Updates the text unless the user is typing in it.
     pub fn sync(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
-        if self.content != text && !self.focus_handle.is_focused(window) {
+        if self.focus_handle.is_focused(window) {
+            return;
+        }
+        // Typed but not yet saved (focus is moving away): keep it for the save.
+        if self.content != self.committed && self.commit_on_blur && self.had_focus {
+            return;
+        }
+        self.committed = text.to_string();
+        if self.content != text {
             self.content = text.to_string();
             self.selected = self.content.len()..self.content.len();
             self.marked = None;
@@ -203,6 +229,16 @@ impl Focusable for LineInput {
 impl Render for LineInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        // Save when focus leaves, as Enter would; the listener fires even if
+        // this field isn't drawn any more (a tab switch).
+        if self.blur_sub.is_none() {
+            self.blur_sub = Some(cx.on_blur(&self.focus_handle, window, |this, window, cx| {
+                if this.commit_on_blur && this.content != this.committed {
+                    this.commit(window, cx);
+                }
+            }));
+        }
+        self.had_focus = focused;
         div()
             .key_context("LineInput")
             .track_focus(&self.focus_handle(cx))

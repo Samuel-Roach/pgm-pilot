@@ -6,7 +6,7 @@ use glam::Vec3;
 use pgm_world::voxels::{RenderKind, Voxels};
 use pgm_xml::model::Shape;
 
-use crate::block_textures::BlockTextures;
+use crate::block_textures::{Alpha, BlockTextures, DIR_VEC, Look, Quad, block_of};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -14,23 +14,28 @@ pub struct Vertex {
     pub pos: [f32; 3],
     /// RGBA, 0–255: the flat colour, used by the schematic look and overlays.
     pub color: [u8; 4],
-    /// Atlas coordinates, or negative for no texture.
+    /// Texture coordinates within the layer, or negative for no texture.
     pub uv: [f32; 2],
     /// What the texture is multiplied by: lighting times biome tint.
     pub tint: [u8; 4],
+    /// Texture array layer.
+    pub layer: u32,
 }
 
 impl Vertex {
     /// An untextured vertex, for overlays and lines.
     pub fn flat(pos: [f32; 3], color: [u8; 4]) -> Self {
-        Vertex { pos, color, uv: [-1., -1.], tint: [255; 4] }
+        Vertex { pos, color, uv: [-1., -1.], tint: [255; 4], layer: 0 }
     }
 }
 
 pub struct TerrainMesh {
     pub vertices: Vec<Vertex>,
+    /// Opaque and cut-out faces.
     pub indices: Vec<u32>,
-    /// Block textures from the Minecraft jar, when one was found.
+    /// Blended faces (stained glass, ice, water), drawn after the rest.
+    pub translucent: Vec<u32>,
+    /// Block models and textures from the Minecraft jar, when one was found.
     pub atlas: Option<BlockTextures>,
 }
 
@@ -44,6 +49,12 @@ const FACES: [([i32; 3], [i32; 3], [i32; 3], f32); 6] = [
     ([1, 0, 0], [0, 1, 0], [0, 0, 1], 0.68),  // east
     ([-1, 0, 0], [0, 0, 1], [0, 1, 0], 0.68), // west
 ];
+
+/// Brightness of a face by the way it points, like Minecraft's fixed lighting.
+fn light_of(n: [f32; 3]) -> f32 {
+    let up = if n[1] > 0. { 1.0 } else { 0.55 };
+    n[0] * n[0] * 0.68 + n[2] * n[2] * 0.80 + n[1] * n[1] * up
+}
 
 /// Vertical extent of a block inside its cell: slabs are half height.
 fn extent(name: &str) -> (f32, f32) {
@@ -63,13 +74,71 @@ fn hash(x: i32, y: i32, z: i32) -> u32 {
     h ^ (h >> 15)
 }
 
-/// Builds the mesh of every visible face, textured when `atlas` is given.
+/// Faces collected for the mesh.
+struct Out {
+    vertices: Vec<Vertex>,
+    opaque: Vec<u32>,
+    translucent: Vec<u32>,
+}
+
+impl Out {
+    /// One quad, corners counter-clockwise; `ao` is 0 (darkest) to 3 per corner.
+    #[allow(clippy::too_many_arguments)]
+    fn quad(&mut self, pos: [[f32; 3]; 4], uv: Option<[[f32; 2]; 4]>, layer: u32, tint: [u8; 3], base: [u8; 3], light: f32, ao: [u8; 4], blend: bool) {
+        let start = self.vertices.len() as u32;
+        for k in 0..4 {
+            let flat = light * [0.52, 0.68, 0.84, 1.0][ao[k] as usize];
+            let color = [0, 1, 2].map(|j| (base[j] as f32 * flat).min(255.) as u8);
+            // Textures carry their own variation; a little brighter than flat colours.
+            let lit = light * [0.55, 0.7, 0.85, 1.0][ao[k] as usize] * 1.18;
+            let t = [0, 1, 2].map(|j| (tint[j] as f32 * lit).min(255.) as u8);
+            self.vertices.push(Vertex { pos: pos[k], color: [color[0], color[1], color[2], 255], uv: uv.map(|u| u[k]).unwrap_or([-1., -1.]), tint: [t[0], t[1], t[2], 255], layer });
+        }
+        let list = if blend { &mut self.translucent } else { &mut self.opaque };
+        // Flip the diagonal so occlusion gradients don't streak.
+        if ao[0] as u32 + ao[2] as u32 >= ao[1] as u32 + ao[3] as u32 {
+            list.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        } else {
+            list.extend_from_slice(&[start + 1, start + 2, start + 3, start + 1, start + 3, start]);
+        }
+    }
+}
+
+/// Corner ambient occlusion for a face of the cell at `x,y,z` pointing along `face`:
+/// `corner` gives each corner's side (-1 or 1) along the face's u and v axes.
+fn corner_ao(v: &Voxels, solid: &dyn Fn(u16) -> bool, x: i32, y: i32, z: i32, face: usize, su: i32, sv: i32) -> u8 {
+    let (n, du, dv, _) = FACES[face];
+    let (ax, ay, az) = (x + n[0], y + n[1], z + n[2]);
+    let occ = |a: i32, b: i32| solid(v.get(ax + du[0] * a + dv[0] * b, ay + du[1] * a + dv[1] * b, az + du[2] * a + dv[2] * b));
+    let (s1, s2, c) = (occ(su, 0), occ(0, sv), occ(su, sv));
+    if s1 && s2 { 0 } else { 3 - (s1 as u8 + s2 as u8 + c as u8) }
+}
+
+/// Builds the mesh of every visible face: block models and textures when
+/// `atlas` is given, else flat-coloured cubes.
 pub fn build_terrain(v: &Voxels, atlas: Option<BlockTextures>) -> TerrainMesh {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
+    let mut out = Out { vertices: Vec::new(), opaque: Vec::new(), translucent: Vec::new() };
     let kinds = &v.kinds;
     let extents: Vec<(f32, f32)> = v.names.iter().map(|n| extent(n)).collect();
-    let solid = |b: u16| kinds[b as usize] == RenderKind::Opaque;
+    // A full cube of opaque pixels hides the faces of its neighbours.
+    let occludes: Vec<bool> = (0..v.names.len())
+        .map(|b| match atlas.as_ref().and_then(|a| a.looks.get(b).cloned().flatten()) {
+            Some(look) => match &*look {
+                Look::Cube(f) => kinds[b] != RenderKind::Liquid && f.iter().all(|f| atlas.as_ref().is_some_and(|a| a.alpha_of(f.layer) == Alpha::Opaque)),
+                _ => false,
+            },
+            None => kinds[b] == RenderKind::Opaque,
+        })
+        .collect();
+    let solid = |b: u16| occludes[b as usize];
+    // Block states as stored by modern worlds, per palette entry.
+    let stored: Vec<Vec<(String, String)>> = v
+        .names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| v.props.get(i).map(|p| p.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap_or_default())
+        .collect();
+    let mut quads: Vec<&Quad> = Vec::new();
 
     for (&(cx, cz), chunk) in &v.chunks {
         for (si, section) in chunk.sections.iter().enumerate() {
@@ -81,102 +150,179 @@ pub fn build_terrain(v: &Voxels, atlas: Option<BlockTextures>) -> TerrainMesh {
                     continue;
                 }
                 let kind = kinds[b as usize];
-                if matches!(kind, RenderKind::Invisible | RenderKind::Thin) {
+                if kind == RenderKind::Invisible {
                     continue;
                 }
                 let (lx, lz, ly) = ((i & 15) as i32, ((i >> 4) & 15) as i32, (i >> 8) as i32);
                 let (x, y, z) = (cx * 16 + lx, base_y + ly, cz * 16 + lz);
-                let (y0, mut y1) = extents[b as usize];
-                if kind == RenderKind::Liquid && kinds[v.get(x, y + 1, z) as usize] != RenderKind::Liquid {
-                    y1 = 0.875;
-                }
                 let base = v.colors[b as usize];
-                let jitter = 0.94 + (hash(x, y, z) % 1000) as f32 / 1000. * 0.08;
-                for (face, &(n, du, dv, light)) in FACES.iter().enumerate() {
-                    let nb = v.get(x + n[0], y + n[1], z + n[2]);
-                    let nk = kinds[nb as usize];
-                    // Faces not flush with the cell edge (slab tops, water) always show.
-                    let flush = match face {
-                        0 => y1 >= 1.,
-                        1 => y0 <= 0.,
-                        _ => true,
-                    };
-                    let visible = !flush
-                        || match kind {
-                            RenderKind::Opaque => nk != RenderKind::Opaque,
-                            RenderKind::SeeThrough => nk != RenderKind::Opaque && nb != b,
-                            RenderKind::Liquid => !matches!(nk, RenderKind::Opaque | RenderKind::Liquid),
-                            _ => false,
-                        };
-                    if !visible {
-                        continue;
+                let look: Option<&Look> = atlas.as_ref().and_then(|a| a.looks.get(b as usize).and_then(|l| l.as_deref()));
+                let cube = match look {
+                    Some(Look::Cube(f)) => Some(Some(*f)),
+                    // No texture: a flat-coloured cube for solid kinds, nothing for small things.
+                    None if matches!(kind, RenderKind::Opaque | RenderKind::SeeThrough | RenderKind::Liquid) => Some(None),
+                    None => continue,
+                    Some(_) => None,
+                };
+                if let Some(faces) = cube {
+                    let (y0, mut y1) = if faces.is_some() && kind != RenderKind::Liquid { (0., 1.) } else { extents[b as usize] };
+                    if kind == RenderKind::Liquid && kinds[v.get(x, y + 1, z) as usize] != RenderKind::Liquid {
+                        y1 = 0.875;
                     }
-                    // Corner ambient occlusion from the layer the face looks into.
-                    let (ax, ay, az) = (x + n[0], y + n[1], z + n[2]);
-                    let occ = |du_s: i32, dv_s: i32| {
-                        solid(v.get(ax + du[0] * du_s + dv[0] * dv_s, ay + du[1] * du_s + dv[1] * dv_s, az + du[2] * du_s + dv[2] * dv_s))
-                    };
-                    let corner_ao = |su: i32, sv: i32| -> u8 {
-                        let s1 = occ(su, 0);
-                        let s2 = occ(0, sv);
-                        let c = occ(su, sv);
-                        if s1 && s2 { 0 } else { 3 - (s1 as u8 + s2 as u8 + c as u8) }
-                    };
-                    let ao = [corner_ao(-1, -1), corner_ao(1, -1), corner_ao(1, 1), corner_ao(-1, 1)];
-                    // Quad corners in (u, v) order: (0,0) (1,0) (1,1) (0,1).
-                    let origin = [
-                        x as f32 + if n[0] > 0 { 1. } else { 0. },
-                        y as f32 + if n[1] > 0 { y1 } else if n[1] < 0 { y0 } else { 0. },
-                        z as f32 + if n[2] > 0 { 1. } else { 0. },
-                    ];
-                    let span = |axis: [i32; 3]| -> [f32; 3] {
+                    let jitter = if faces.is_some() { 1. } else { 0.94 + (hash(x, y, z) % 1000) as f32 / 1000. * 0.08 };
+                    for (face, &(n, du, dv, light)) in FACES.iter().enumerate() {
+                        let nb = v.get(x + n[0], y + n[1], z + n[2]);
+                        // Faces not flush with the cell edge (slab tops, water) always show.
+                        let flush = match face {
+                            0 => y1 >= 1.,
+                            1 => y0 <= 0.,
+                            _ => true,
+                        };
+                        let visible = !flush
+                            || match kind {
+                                RenderKind::Liquid => !solid(nb) && kinds[nb as usize] != RenderKind::Liquid,
+                                // See-through cubes (glass, leaves) hide the faces they share with their own kind.
+                                _ => !solid(nb) && (solid(b) || nb != b),
+                            };
+                        if !visible {
+                            continue;
+                        }
+                        let ao = [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(su, sv)| corner_ao(v, &solid, x, y, z, face, su, sv));
+                        let origin = [
+                            x as f32 + if n[0] > 0 { 1. } else { 0. },
+                            y as f32 + if n[1] > 0 { y1 } else if n[1] < 0 { y0 } else { 0. },
+                            z as f32 + if n[2] > 0 { 1. } else { 0. },
+                        ];
                         // Side faces span the block's own height.
-                        if axis[1] != 0 { [0., y1 - y0, 0.] } else { [axis[0] as f32, 0., axis[2] as f32] }
-                    };
-                    let (su, sv) = (span(du), span(dv));
-                    let lift = if n[1] == 0 { y0 } else { 0. };
-                    let tex = atlas.as_ref().and_then(|t| t.faces.get(b as usize).copied().flatten().map(|f| (f[face], t.tiles as f32)));
-                    let start = vertices.len() as u32;
-                    for (k, (a, c)) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)].into_iter().enumerate() {
-                        let shade = light * jitter * [0.52, 0.68, 0.84, 1.0][ao[k] as usize];
-                        let color = [0, 1, 2].map(|j| (base[j] as f32 * shade).min(255.) as u8);
-                        // Texture coordinates: sides keep the texture's top at the block's top,
-                        // and slabs show the matching half.
-                        let (tu, tv) = match face {
-                            0 => (c, a),
-                            1 => (a, c),
-                            2 | 4 => (c, 1. - (y0 + a * (y1 - y0))),
-                            _ => (a, 1. - (y0 + c * (y1 - y0))),
-                        };
-                        let (uv, tint) = match tex {
-                            Some((f, tiles)) => {
-                                let (tx, ty) = ((f.tile % tiles as u32) as f32, (f.tile / tiles as u32) as f32);
-                                let inset = |t: f32| t.clamp(0.002, 0.998);
-                                // Textures carry their own variation, so no jitter; a little brighter than flat colours.
-                                let lit = light * [0.55, 0.7, 0.85, 1.0][ao[k] as usize] * 1.18;
-                                let t = [0, 1, 2].map(|j| (f.tint[j] as f32 * lit).min(255.) as u8);
-                                ([(tx + inset(tu)) / tiles, (ty + inset(tv)) / tiles], [t[0], t[1], t[2], 255])
-                            }
-                            None => ([-1., -1.], [255; 4]),
-                        };
-                        vertices.push(Vertex {
-                            pos: [origin[0] + su[0] * a + sv[0] * c, origin[1] + lift + su[1] * a + sv[1] * c, origin[2] + su[2] * a + sv[2] * c],
-                            color: [color[0], color[1], color[2], 255],
-                            uv,
-                            tint,
+                        let span = |axis: [i32; 3]| -> [f32; 3] { if axis[1] != 0 { [0., y1 - y0, 0.] } else { [axis[0] as f32, 0., axis[2] as f32] } };
+                        let (su, sv) = (span(du), span(dv));
+                        let lift = if n[1] == 0 { y0 } else { 0. };
+                        let corners = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)];
+                        let pos = corners.map(|(a, c)| [origin[0] + su[0] * a + sv[0] * c, origin[1] + lift + su[1] * a + sv[1] * c, origin[2] + su[2] * a + sv[2] * c]);
+                        // Sides keep the texture's top at the block's top.
+                        let uv = corners.map(|(a, c)| match face {
+                            0 => [c, a],
+                            1 => [a, c],
+                            2 | 4 => [c, 1. - (y0 + a * (y1 - y0))],
+                            _ => [a, 1. - (y0 + c * (y1 - y0))],
                         });
+                        match faces {
+                            Some(f) => {
+                                let blend = atlas.as_ref().is_some_and(|a| a.alpha_of(f[face].layer) == Alpha::Translucent);
+                                out.quad(pos, Some(uv), f[face].layer, f[face].tint, base, light, ao, blend);
+                            }
+                            None => out.quad(pos, None, 0, [255; 3], base, light * jitter, ao, false),
+                        }
                     }
-                    // Flip the diagonal so occlusion gradients don't streak.
-                    if ao[0] as u32 + ao[2] as u32 >= ao[1] as u32 + ao[3] as u32 {
-                        indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
-                    } else {
-                        indices.extend_from_slice(&[start + 1, start + 2, start + 3, start + 1, start + 3, start]);
+                    continue;
+                }
+                // Any other shape: the model's quads for this block's state.
+                let Some(look) = look else { continue };
+                let atlas = atlas.as_ref().expect("a look implies textures");
+                let inferred;
+                let props: Vec<(&str, &str)> = if stored[b as usize].is_empty() {
+                    inferred = infer_state(v, &solid, b, x, y, z);
+                    inferred.iter().map(|(k, v)| (*k, v.as_str())).collect()
+                } else {
+                    stored[b as usize].iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+                };
+                quads.clear();
+                look.quads(&props, &mut quads);
+                for q in &quads {
+                    if let Some(c) = q.cull {
+                        let n = FACES[c].0;
+                        if solid(v.get(x + n[0], y + n[1], z + n[2])) {
+                            continue;
+                        }
                     }
+                    let pos = q.pos.map(|p| [x as f32 + p[0], y as f32 + p[1], z as f32 + p[2]]);
+                    // Faces on the cell's edge get corner shading like cubes.
+                    let ao = match dir_of(q) {
+                        Some(face) => {
+                            let (_, du, dv, _) = FACES[face];
+                            let side = |p: &[f32; 3], axis: [i32; 3]| {
+                                let i = axis.iter().position(|&a| a != 0).unwrap_or(0);
+                                if p[i] < 0.5 { -1 } else { 1 }
+                            };
+                            q.pos.map(|p| corner_ao(v, &solid, x, y, z, face, side(&p, du), side(&p, dv)))
+                        }
+                        None => [3; 4],
+                    };
+                    let blend = atlas.alpha_of(q.tex.layer) == Alpha::Translucent;
+                    out.quad(pos, Some(q.uv), q.tex.layer, q.tex.tint, base, light_of(q.normal), ao, blend);
                 }
             }
         }
     }
-    TerrainMesh { vertices, indices, atlas }
+    TerrainMesh { vertices: out.vertices, indices: out.opaque, translucent: out.translucent, atlas }
+}
+
+/// The face a quad lies on, if it's flat against one side of its cell.
+fn dir_of(q: &Quad) -> Option<usize> {
+    let face = DIR_VEC.iter().position(|d| (0..3).all(|i| (d[i] - q.normal[i]).abs() < 1e-3))?;
+    let axis = (0..3).find(|&i| DIR_VEC[face][i] != 0.)?;
+    let edge = if DIR_VEC[face][axis] > 0. { 1. } else { 0. };
+    q.pos.iter().all(|p| (p[axis] - edge).abs() < 1e-4).then_some(face)
+}
+
+/// A block's state worked out from its neighbours, for 1.8 worlds (which
+/// don't store one): fence and pane connections, which wall a ladder or torch
+/// hangs on, slab halves, and the top half of doors and tall plants.
+fn infer_state(v: &Voxels, solid: &dyn Fn(u16) -> bool, b: u16, x: i32, y: i32, z: i32) -> Vec<(&'static str, String)> {
+    let name = v.names[b as usize].as_str();
+    let n = block_of(name);
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for (suffix, half) in [("_top", "top"), ("_bottom", "bottom"), ("_double", "double")] {
+        if name.ends_with(suffix) && n != name {
+            out.push(("type", half.into()));
+        }
+    }
+    let family = |s: &str| -> u8 {
+        if s.contains("fence") && !s.contains("gate") {
+            1
+        } else if s.contains("pane") || s.contains("iron_bars") {
+            2
+        } else if s.ends_with("_wall") {
+            3
+        } else {
+            0
+        }
+    };
+    let name_at = |dx: i32, dy: i32, dz: i32| block_of(&v.names[v.get(x + dx, y + dy, z + dz) as usize]).to_string();
+    let solid_at = |dx: i32, dy: i32, dz: i32| solid(v.get(x + dx, y + dy, z + dz));
+    let sides = [("north", 0, -1), ("south", 0, 1), ("east", 1, 0), ("west", -1, 0)];
+    let fam = family(n);
+    if fam != 0 {
+        for (side, dx, dz) in sides {
+            let other = name_at(dx, 0, dz);
+            let joins = solid_at(dx, 0, dz) || family(&other) == fam || fam == 1 && other.contains("fence_gate") || fam == 3 && family(&other) == 1;
+            out.push((side, if joins { "true" } else { "false" }.into()));
+        }
+        if fam == 3 {
+            out.push(("up", "true".into()));
+        }
+    }
+    // Things hung on a wall face away from it.
+    let hung = n.contains("ladder") || n.contains("wall_torch") || n.contains("wall_sign") || n.contains("wall_banner") || n.ends_with("wall_head") || n.ends_with("wall_skull");
+    if hung {
+        for (facing, dx, dz) in [("north", 0, 1), ("south", 0, -1), ("west", 1, 0), ("east", -1, 0)] {
+            if solid_at(dx, 0, dz) {
+                out.push(("facing", facing.into()));
+                break;
+            }
+        }
+    }
+    if n == "vine" {
+        for (side, dx, dz) in sides {
+            out.push((side, solid_at(dx, 0, dz).to_string()));
+        }
+        out.push(("up", solid_at(0, 1, 0).to_string()));
+    }
+    let two_high = n.contains("door") && !n.contains("trapdoor") || matches!(n, "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "tall_seagrass");
+    if two_high {
+        out.push(("half", if name_at(0, -1, 0) == n { "upper" } else { "lower" }.into()));
+    }
+    out
 }
 
 /// Finite bounds for drawing a shape: infinite sides are clipped to `limit`.

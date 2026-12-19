@@ -238,7 +238,7 @@ impl Workspace {
                 .flex_col()
                 .gap(px(S5))
                 .child(h1("Map info"))
-                .child(div().flex().flex_wrap().gap(px(S3)).child(div().flex_1().min_w(px(220.)).child(field("Name", input_of("name")))).child(div().w(px(120.)).child(field("Version", input_of("version")))).child(div().w(px(140.)).child(field("Created", input_of("created")))))
+                .child(div().flex().flex_wrap().gap(px(S3)).child(div().flex_1().min_w(px(220.)).child(field("Name", input_of("name")))).child(div().w(px(120.)).child(field("Version", input_of("version")))).child(div().w(px(160.)).child(field("Created", date_picker(self, meta.created.as_deref(), cx)))))
                 .child(field("Objective", input_of("objective")))
                 .child(field("Gamemode", gm.into_any_element()))
                 .child(
@@ -705,4 +705,132 @@ fn filter_use(doc: &pgm_xml::Document, r: &pgm_xml::pgm::Reference) -> (String, 
         (n, None, None) => format!("inside {n}"),
     };
     (text, doc.node(el).range.start)
+}
+
+/// The `<created>` field: the date as words, opening a month calendar.
+fn date_picker(ws: &Workspace, value: Option<&str>, cx: &Context<Workspace>) -> AnyElement {
+    use crate::dates;
+    let picked = value.and_then(dates::parse);
+    let shown = match (picked, value.filter(|v| !v.trim().is_empty())) {
+        (Some(d), _) => dates::label(d),
+        (None, Some(raw)) => raw.to_string(),
+        (None, None) => "Choose a date".into(),
+    };
+    let open = ws.module_popup.as_deref() == Some("created");
+    let exit = !open && ws.popup_exit.as_deref() == Some("created");
+    let mut wrap = div().relative().flex().flex_col().child(
+        div()
+            .id("created")
+            .flex()
+            .items_center()
+            .gap(px(S2))
+            .h(px(theme::CONTROL_H))
+            .px(px(10.))
+            .rounded(px(R))
+            .bg(color(if open { theme::RAISED_2 } else { theme::RAISED }))
+            .hover(|s| s.bg(color(theme::RAISED_2)))
+            .cursor_pointer()
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(color(if picked.is_some() { theme::INK } else { theme::INK_3 })).child(shown))
+            .child(motion::chevron(SharedString::from(format!("created-chev-{open}")), open, color(theme::INK_3)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Open on the chosen date's month, or this month.
+                let (y, m, _) = picked.unwrap_or_else(dates::today);
+                this.date_month = (y, m);
+                this.toggle_popup("created", cx);
+            })),
+    );
+    if open || exit {
+        let (y, m) = ws.date_month;
+        let today = dates::today();
+        let first = dates::weekday(y, m, 1);
+        let days = dates::days_in_month(y, m);
+        const CELL: f32 = 34.;
+        let set = |date: (i32, u32, u32)| {
+            let text = dates::format(date);
+            move |this: &mut Workspace, cx: &mut Context<Workspace>| {
+                let text = text.clone();
+                this.edit_doc(cx, |doc| model::set_header_text(doc, "created", &text).into_iter().collect());
+                this.close_popup(cx);
+            }
+        };
+        let step = |by: i32| {
+            move |this: &mut Workspace, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Workspace>| {
+                let (y, m) = this.date_month;
+                let i = y * 12 + m as i32 - 1 + by;
+                this.date_month = (i.div_euclid(12), i.rem_euclid(12) as u32 + 1);
+                cx.notify();
+            }
+        };
+        let nav = |id: &'static str, flip: bool, tip: &'static str| {
+            let mut chev = icon("chevron", 14.).text_color(color(theme::INK_2));
+            if flip {
+                chev = chev.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI)));
+            }
+            div()
+                .id(id)
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(theme::RAISED_2)))
+                .child(chev)
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .pb(px(S1))
+            .child(div().flex_1().pl(px(S2)).font_weight(gpui::FontWeight::MEDIUM).child(format!("{} {y}", dates::MONTHS[(m - 1) as usize])))
+            .child(nav("month-prev", true, "Previous month").on_click(cx.listener(step(-1))))
+            .child(nav("month-next", false, "Next month").on_click(cx.listener(step(1))));
+        let weekdays = div().flex().children(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(|d| div().w(px(CELL)).h(px(24.)).flex().items_center().justify_center().text_size(px(11.)).text_color(color(theme::INK_3)).child(d)));
+        let mut grid = div().flex().flex_wrap().w(px(CELL * 7.));
+        for _ in 0..first {
+            grid = grid.child(div().size(px(CELL)));
+        }
+        for d in 1..=days {
+            let date = (y, m, d);
+            let on = picked == Some(date);
+            let is_today = today == date;
+            let pick = set(date);
+            grid = grid.child(
+                div()
+                    .id(("day", d as usize))
+                    .size(px(CELL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(on, |c| c.bg(color(theme::ACCENT_FILL)).text_color(color(theme::ACCENT)))
+                    .when(!on, |c| c.text_color(color(theme::INK)).hover(|s| s.bg(color(theme::RAISED_2))))
+                    .when(is_today && !on, |c| c.border_1().border_color(color(theme::HAIRLINE_STRONG)))
+                    .child(d.to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| pick(this, cx))),
+            );
+        }
+        let go_today = set(today);
+        let footer = div()
+            .flex()
+            .pt(px(S1))
+            .child(theme::quiet_button("date-today", "check", "Today").on_click(cx.listener(move |this, _, _, cx| go_today(this, cx))));
+        let menu = div()
+            .p(px(S2))
+            .rounded(px(R))
+            .bg(color(theme::RAISED))
+            .border_1()
+            .border_color(color(theme::HAIRLINE_STRONG))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(weekdays)
+            .child(grid)
+            .child(footer)
+            .when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
+        wrap = wrap.child(motion::dropdown(menu, format!("created-{}", ws.seq), open, theme::CONTROL_H + 4.));
+    }
+    wrap.into_any_element()
 }

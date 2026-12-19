@@ -10,6 +10,8 @@ mod motion;
 mod mojang;
 mod panels;
 mod recent;
+mod dates;
+mod shell;
 mod templates;
 mod block_textures;
 mod textures;
@@ -19,17 +21,18 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use gpui::{App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px, size};
+use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px, size};
 use gpui_platform::application;
 
-use workspace::{CloseWorld, OpenWorld, SaveMap, ShowExport, ShowMeta, ShowPrune, ShowRegions, ShowXml, Workspace};
+use workspace::{CloseWorld, OpenWorld, SaveMap, ShowExport, ShowMeta, ShowPrune, ShowRegions, ShowXml};
 
 actions!(app, [Quit]);
 
 fn main() {
     // GPUI reports setup problems (such as missing text rendering) through `log`.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let start = std::env::args().nth(1).map(PathBuf::from);
+    // Each world named on the command line opens in its own tab.
+    let start: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
 
     application().with_assets(icons::Assets).run(move |cx: &mut App| {
         set_dock_icon();
@@ -71,6 +74,11 @@ fn main() {
             KeyBinding::new("cmd-o", OpenWorld, None),
             KeyBinding::new("cmd-s", SaveMap, None),
             KeyBinding::new("cmd-w", CloseWorld, None),
+            KeyBinding::new("cmd-t", shell::NewTab, None),
+            KeyBinding::new("ctrl-tab", shell::NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", shell::PrevTab, None),
+            KeyBinding::new("cmd-shift-]", shell::NextTab, None),
+            KeyBinding::new("cmd-shift-[", shell::PrevTab, None),
             KeyBinding::new("cmd-1", ShowPrune, None),
             KeyBinding::new("cmd-2", ShowRegions, None),
             KeyBinding::new("cmd-3", ShowMeta, None),
@@ -93,10 +101,10 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let ws = cx.new(|cx| Workspace::new(start.clone(), window, cx));
-                let focus = ws.read(cx).focus_handle(cx);
+                let shell = cx.new(|cx| shell::Shell::new(start.clone(), window, cx));
+                let focus = shell.read(cx).active_focus(cx);
                 window.focus(&focus, cx);
-                ws
+                shell
             },
         )
         .detach();
