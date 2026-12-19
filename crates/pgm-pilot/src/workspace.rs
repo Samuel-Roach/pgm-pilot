@@ -244,6 +244,10 @@ pub struct Workspace {
     pub already_open: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) -> bool>>,
     /// Width of field names in module forms; narrower in the region inspector.
     pub field_label_w: f32,
+    /// How far the form being drawn is indented, to narrow its labels by.
+    pub field_indent: f32,
+    /// The scroll of the module pages (also set by PGM_PILOT_SCROLL, for screenshots).
+    pub meta_scroll: gpui::ScrollHandle,
     pub toast_n: usize,
     /// Whether the map.xml panel is shown beside the module forms.
     pub xml_open: bool,
@@ -309,11 +313,11 @@ pub fn check_world(path: &Path) -> WorldCheck {
 
 impl Workspace {
     pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let meta_inputs = ["name", "version", "objective"]
+        let meta_inputs: Vec<(&'static str, Entity<LineInput>)> = ["name", "version", "objective"]
             .into_iter()
-            .map(|tag| (tag, input(if tag == "created" { "YYYY-MM-DD" } else { tag }, tag == "created", cx, move |this, text, _, cx| this.edit_doc(cx, |doc| model::set_header_text(doc, tag, text.trim()).into_iter().collect()))))
+            .map(|tag| (tag, input(tag, tag == "version", cx, move |this, text, _, cx| this.edit_doc(cx, |doc| model::set_header_text(doc, tag, text.trim()).into_iter().collect()))))
             .collect();
-        let bound_inputs = (0..8).map(|i| input("", true, cx, move |this, text, _, cx| this.set_bound(i, text, cx))).collect();
+        let bound_inputs: Vec<Entity<LineInput>> = (0..8).map(|i| input("", true, cx, move |this, text, _, cx| this.set_bound(i, text, cx))).collect();
         let id_input = input("id", true, cx, |this, text, _, cx| this.rename_selected(text, cx));
         let author_input = input("Add by Minecraft username", false, cx, |this, text, _, cx| this.add_author(text, cx));
         let outline_filter = input("Filter regions, teams, kits…", false, cx, |_, _, _, cx| cx.notify());
@@ -323,6 +327,21 @@ impl Workspace {
         for i in [&author_input, &outline_filter, &export_dest, &rename] {
             i.update(cx, |i, _| i.commit_on_blur = false);
         }
+        // What each accepts; anything else shakes and isn't saved.
+        use crate::panels::modules::checked;
+        use crate::validate as v;
+        let check = |f: fn(&str) -> bool| Some(Rc::new(f) as v::Check);
+        for (tag, i) in &meta_inputs {
+            if *tag == "version" {
+                checked(i, check(v::version), cx);
+            }
+        }
+        for i in &bound_inputs {
+            checked(i, check(v::number), cx);
+        }
+        checked(&id_input, check(v::id), cx);
+        checked(&rename, check(v::id), cx);
+        checked(&author_input, check(v::username), cx);
         let mut this = Workspace {
             focus: cx.focus_handle(),
             screen: Screen::Welcome(None),
@@ -360,7 +379,9 @@ impl Workspace {
             xml_open: false,
             toast_shown: None,
             already_open: None,
-            field_label_w: 120.,
+            field_label_w: theme::LABEL_W,
+            field_indent: 0.,
+            meta_scroll: gpui::ScrollHandle::new(),
             toast_n: 0,
             xml_w: 480.,
             xml_drag: None,
@@ -382,7 +403,11 @@ impl Workspace {
             region_drop_hint: None,
             folder_rename: None,
             folder_input: input("Folder name", false, cx, |this, text, _, cx| this.rename_folder(text, cx)),
-            center_input: input("x, z", true, cx, |this, text, _, cx| this.set_center_text(text, cx)),
+            center_input: {
+                let i = input("x, z", true, cx, |this, text, _, cx| this.set_center_text(text, cx));
+                checked(&i, check(v::xz), cx);
+                i
+            },
             seq: 0,
             tab_from: None,
             message: None,
@@ -546,6 +571,9 @@ impl Workspace {
             self.kit_sel = Some((kit.to_string(), slot.to_string()));
         }
         self.xml_open = std::env::var("PGM_PILOT_XML").is_ok();
+        if let Some(y) = std::env::var("PGM_PILOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+            self.meta_scroll.set_offset(gpui::point(px(0.), px(-y)));
+        }
         // Dev hook: open a region's right-click menu at a point (`id@x,y`).
         if let Some((id, at)) = std::env::var("PGM_PILOT_CONTEXT").ok().and_then(|v| v.split_once('@').map(|(a, b)| (a.to_string(), b.to_string()))) {
             if let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
@@ -836,7 +864,11 @@ impl Workspace {
                 .map(|(id, _)| {
                     let field = |k: usize, cx: &mut Context<Self>| {
                         let id = id.clone();
-                        input(["display name", "colour", "max", "overfill"][k], k >= 2, cx, move |this, text, _, cx| this.set_team_field(&id, k, text, cx))
+                        let i = input(["display name", "colour", "max", "overfill"][k], k >= 2, cx, move |this, text, _, cx| this.set_team_field(&id, k, text, cx));
+                        if k >= 2 {
+                            crate::panels::modules::checked(&i, Some(Rc::new(|s: &str| crate::validate::whole_in(s, 0, 10_000))), cx);
+                        }
+                        i
                     };
                     (id.clone(), [field(0, cx), field(1, cx), field(2, cx), field(3, cx)])
                 })

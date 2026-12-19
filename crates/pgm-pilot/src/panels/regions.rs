@@ -67,6 +67,34 @@ pub(crate) fn outliner_groups(doc: &Document, shapes: &[MapShape], colors: &std:
     vec![("Teams", teams), ("Regions", regions_rows), ("Objectives", objectives), ("Kits & filters", kits)]
 }
 
+/// The icon for an outliner row's kind: a region's shape, or what the thing is.
+pub(crate) fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "cuboid" => "cuboid",
+        "cylinder" => "cylinder",
+        "sphere" => "sphere",
+        "rectangle" => "rectangle",
+        "circle" => "circle",
+        "block" => "block",
+        "point" => "point",
+        "union" => "union",
+        "intersect" => "intersect",
+        "complement" => "subtract",
+        "negative" => "negative",
+        "mirror" => "mirror",
+        "translate" => "translate",
+        "half" => "half",
+        "everywhere" | "nowhere" => "frame",
+        "team" => "user",
+        "kit" => "gift",
+        "filter" => "filter",
+        "wool" | "destroyable" | "core" | "monument" => "i-block",
+        "flag" => "flag",
+        "control-point" | "hill" | "payload" => "target",
+        _ => "tag",
+    }
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -227,17 +255,13 @@ impl Workspace {
                     .hover(|s| s.text_color(color(theme::INK_2)))
                     .child(motion::chevron(SharedString::from(format!("og-chev-{group}-{collapsed}")), !collapsed, color(theme::INK_3)))
                     .child(div().flex_1().child(group))
-                    .child(
+                    // The count, which the eye takes over on hover (and keeps while hidden).
+                    .child(crate::panels::outliner::eye_slot(
+                        &hover,
+                        hidden,
+                        crate::panels::outliner::count_mark(count),
                         div()
                             .id(SharedString::from(format!("outline-eye-{group}")))
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(theme::R))
-                            .opacity(if hidden { 1. } else { 0. })
-                            .group_hover(hover.clone(), |s| s.opacity(1.))
-                            .hover(|s| s.bg(color(theme::RAISED_2)))
                             .child(motion::icon_in(icon(if hidden { "eye-off" } else { "eye" }, 13.).text_color(color(theme::INK_2)), SharedString::from(format!("og-eye-{group}-{hidden}"))))
                             .tooltip(move |_, cx| cx.new(|_| Tooltip(if hidden { "Show in the 3D view".into() } else { "Hide from the 3D view".into() })).into())
                             .on_click(cx.listener(move |this, _, w, cx| {
@@ -248,8 +272,7 @@ impl Workspace {
                                 this.doc_changed(w, cx);
                                 cx.notify();
                             })),
-                    )
-                    .child(mono(count.to_string()).text_size(px(11.)).w(px(24.)).text_right())
+                    ))
                     .when(group == "Regions", |d| {
                         // Dropping a region on the group takes it out of its folder.
                         d.drag_over::<crate::panels::outliner::RegionDrag>(|s, _, _, _| s.bg(color(theme::ACCENT_FILL))).on_drop(cx.listener(|this, dr: &crate::panels::outliner::RegionDrag, _, cx| {
@@ -287,16 +310,18 @@ impl Workspace {
                         .gap(px(theme::S2))
                         .h(px(28.))
                         .mx(px(theme::S2))
-                        .px(px(theme::S2))
+                        .pl(px(theme::S2))
+                        .pr(px(theme::S1))
                         .rounded(px(theme::R))
                         .cursor_pointer()
                         .when(on, |d| d.bg(color(theme::RAISED_2)).text_color(color(theme::INK)))
                         .when(!on, |d| d.text_color(color(theme::INK_2)).hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK))))
                         .when(hidden, |d| d.opacity(0.5))
-                        .child(theme::swatch(rgb3(r.color, 1.)))
+                        .child(div().w(px(14.)).flex_none().flex().justify_center().child(theme::swatch(rgb3(r.color, 1.))))
                         // The name keeps its room; the kind gives way first.
                         .child(div().flex_shrink(1.).min_w(px(40.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.label))
-                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_right().font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK_3)).child(r.kind))
+                        .child(div().flex_1())
+                        .child(div().w(px(24.)).h(px(22.)).flex_none().child(crate::panels::outliner::kind_mark(&r.kind).size_full().flex().items_center().justify_end()))
                         .on_click(cx.listener(move |this, _, w, cx| this.jump_to(el, w, cx))),
                     SharedString::from(format!("orow-{group}-{ri}")),
                     ri.min(12),
@@ -599,7 +624,7 @@ impl Workspace {
             .p(px(theme::S4))
             .flex()
             .flex_col()
-            .gap(px(theme::S5));
+            .gap(px(theme::S6));
         let (Some(editor), Some(viewport)) = (self.editor(), self.viewport()) else {
             return panel.child(label("No map.xml yet. Pick a template in XML."));
         };
@@ -660,9 +685,10 @@ impl Workspace {
         let mut panel = panel.child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(theme::S2))
-                .child(theme::swatch(rgb3(rgb, 1.)))
+                // The swatch sits on the title's line, not between title and kind.
+                .child(div().h(px(22.)).flex().items_center().child(theme::swatch(rgb3(rgb, 1.))))
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(mono(id.clone().unwrap_or_else(|| format!("<{kind}>"))).text_size(px(15.)).font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap()).child(label(sub)))
                 .when(shape.is_some(), |d| {
                     d.child(theme::icon_button("frame", "frame").tooltip(|_, cx| cx.new(|_| Tooltip("Frame in view · F".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
@@ -678,11 +704,14 @@ impl Workspace {
                 .child(theme::danger_icon_button("delete", "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Delete · ⌫ (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.delete_element(el, cx)))),
         );
 
+        // Its properties, as one group: where it is, what it's for, its id.
+        let mut props = div().flex().flex_col().gap(px(theme::GROUP_GAP));
         // Bounds.
         if let Some(s) = shape {
             let fields = &self.bound_inputs;
             let row = |name: &'static str, cells: Vec<gpui::AnyElement>| {
-                div().flex().items_center().gap(px(6.)).child(div().w(px(52.)).flex_none().text_color(color(theme::INK_2)).child(name)).children(cells.into_iter().map(|c| div().flex_1().min_w(px(0.)).child(c)))
+                // Coordinates share the value column in equal cells.
+                theme::labelled(name, theme::PANEL_LABEL_W, div().flex_1().flex().gap(px(6.)).children(cells.into_iter().map(|c| div().flex_1().min_w(px(0.)).child(c))))
             };
             let f = |i: usize| fields[i].clone().into_any_element();
             let rows: Vec<gpui::Div> = match s.shape {
@@ -703,26 +732,22 @@ impl Workspace {
                 Shape::Rectangle { .. } | Shape::Circle { .. } => "All heights".into(),
                 _ => String::new(),
             };
-            panel = panel.child(div().flex().flex_col().gap(px(6.)).children(rows).when(!dims.is_empty(), |d| d.child(div().pl(px(58.)).child(label(dims)))));
+            props = props.child(div().flex().flex_col().children(rows).when(!dims.is_empty(), |d| d.child(div().pl(px(theme::PANEL_LABEL_W + theme::S3)).child(label(dims)))));
 
             // Role.
             let role = s.role;
             let team = s.team.clone();
-            let mut role_box = div().flex().flex_col().gap(px(theme::S2)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::S2))
-                    .child(div().w(px(52.)).text_color(color(theme::INK_2)).child("Role"))
-                    .child(div().child(role_name(role)))
-                    .when_some(team.clone(), |d, t| d.child(theme::swatch(rgb3(rgb, 1.))).child(mono(t).text_size(px(12.)).text_color(color(theme::INK_2)))),
-            );
+            let mut role_box = div().flex().flex_col().child(theme::labelled(
+                "Role",
+                theme::PANEL_LABEL_W,
+                div().flex().items_center().gap(px(theme::S2)).child(div().child(role_name(role))).when_some(team.clone(), |d, t| d.child(theme::swatch(rgb3(rgb, 1.))).child(mono(t).text_size(px(12.)).text_color(color(theme::INK_2)))),
+            ));
             if matches!(role, Role::Other | Role::Protection | Role::KitArea) {
                 if let Some(id) = id.clone() {
                     let teams: Vec<String> = index.definitions.iter().filter(|d| d.ns == Namespace::Team && doc.node(d.element).parent.and_then(|p| doc.name(p)) == Some("teams")).map(|d| d.id.clone()).collect();
                     if !teams.is_empty() {
                         role_box = role_box.child(
-                            div().flex().flex_wrap().items_center().gap(px(theme::S1)).pl(px(60.)).child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child("Spawn for")).children(teams.into_iter().enumerate().map(|(i, t)| {
+                            div().flex().flex_wrap().items_center().gap(px(theme::S1)).pl(px(theme::PANEL_LABEL_W + theme::S3)).child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child("Spawn for")).children(teams.into_iter().enumerate().map(|(i, t)| {
                                 let (team, region) = (t.clone(), id.clone());
                                 let c = colors_get(&colors, &t);
                                 let tip = SharedString::from(format!("Make it {t}'s spawn"));
@@ -747,19 +772,19 @@ impl Workspace {
                     }
                 }
             }
-            panel = panel.child(role_box);
+            props = props.child(role_box);
         } else {
-            let mut attrs = div().flex().flex_col().gap(px(6.));
+            let mut attrs = div().flex().flex_col();
             // The id has its own row below.
             for (name, inp) in self.attr_inputs.iter().filter(|(n, _)| n != "id") {
-                attrs = attrs.child(div().flex().items_center().gap(px(8.)).child(div().w(px(80.)).flex_none().text_color(color(theme::INK_2)).child(name.clone())).child(div().flex_1().child(inp.clone())));
+                attrs = attrs.child(theme::labelled(theme::sentence(name), theme::PANEL_LABEL_W, div().flex_1().child(inp.clone())));
             }
             if self.attr_inputs.is_empty() {
                 if let Some(t) = doc.simple_text(el) {
                     attrs = attrs.child(label(t.trim().to_string()));
                 }
             }
-            panel = panel.child(attrs);
+            props = props.child(attrs);
         }
 
         // Id, renamed everywhere; then what uses it.
@@ -767,7 +792,8 @@ impl Workspace {
             let ns = index.definitions.iter().find(|d| d.element == el).map(|d| d.ns).unwrap_or(Namespace::Region);
             let refs: Vec<_> = index.references_to(ns, i).collect();
             let tip = SharedString::from(format!("Enter renames it in all {}", plural(refs.len() + 1, "place", "places")));
-            panel = panel.child(div().id("id-row").flex().items_center().gap(px(theme::S2)).child(div().w(px(52.)).flex_none().text_color(color(theme::INK_2)).child("Id")).child(div().flex_1().child(self.id_input.clone())).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()));
+            props = props.child(div().id("id-row").child(theme::labelled("Id", theme::PANEL_LABEL_W, div().flex_1().child(self.id_input.clone()))).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()));
+            panel = panel.child(std::mem::replace(&mut props, div()));
             let mut list = div().flex().flex_col();
             for (k, r) in refs.iter().take(12).enumerate() {
                 let user = r.element;
@@ -808,6 +834,8 @@ impl Workspace {
                     .when(refs.is_empty(), |d| d.child(label("Nothing yet")))
                     .child(list.mx(px(-8.))),
             );
+        } else {
+            panel = panel.child(props);
         }
         panel
     }
@@ -1029,7 +1057,7 @@ impl Workspace {
 
         // Rules that apply filters in this region.
         let n = rules.len();
-        let mut rule_list = div().flex().flex_col().gap(px(theme::S2));
+        let mut rule_list = div().flex().flex_col().gap(px(theme::S3));
         for (i, row) in rules.iter().enumerate() {
             let path = row.path.clone();
             let g = SharedString::from(format!("rule-{i}"));
@@ -1037,17 +1065,16 @@ impl Workspace {
             let mut row = row.clone();
             row.attrs.retain(|(n, _)| n != "region");
             row.unset.retain(|f| f.name != "region");
-            self.field_label_w = 76.;
+            let saved = (self.field_label_w, self.field_indent);
+            (self.field_label_w, self.field_indent) = (theme::PANEL_LABEL_W, 0.);
             let fields = self.render_fields(&row, &ids, window, cx);
-            self.field_label_w = 120.;
+            (self.field_label_w, self.field_indent) = saved;
             rule_list = rule_list.child(
                 div()
                     .group(g.clone())
                     .flex()
                     .flex_col()
-                    .gap(px(theme::S1))
-                    .pt(px(theme::S1))
-                    .when(i > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE)))
+                    .when(i > 0, |d| d.pt(px(theme::S3)).border_t_1().border_color(color(theme::HAIRLINE)))
                     .child(
                         div()
                             .flex()
@@ -1081,7 +1108,8 @@ impl Workspace {
         );
 
         // Combine with another region into a new one.
-        let mut combine = div().flex().flex_wrap().gap(px(theme::S1));
+        // Three equal cells across the panel, each action centred in its own.
+        let mut combine = div().flex().gap(px(theme::S1));
         for (kind, ic, text, tip) in [("union", "union", "Union", "Both regions together"), ("complement", "subtract", "Subtract", "This region minus another"), ("intersect", "intersect", "Overlap", "Only where both overlap")] {
             let key = format!("combine-{kind}");
             let base = id.clone();
@@ -1091,8 +1119,11 @@ impl Workspace {
             combine = combine.child(
                 div()
                     .relative()
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
-                    .child(theme::quiet_button(SharedString::from(key.clone()), ic, text).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into()).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))))
+                    .flex_col()
+                    .child(theme::quiet_button(SharedString::from(key.clone()), ic, text).ml(px(0.)).justify_center().tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into()).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))))
                     .children(menu),
             );
         }

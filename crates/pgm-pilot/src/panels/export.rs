@@ -220,7 +220,19 @@ impl Workspace {
             (p.world.join("map.png").is_file(), dim.join("entities").is_dir())
         }).unwrap_or((false, false));
         let dest_name = PathBuf::from(&dest).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| world_name.clone());
-        let file = |name: String, note: &'static str| div().flex().h(px(26.)).pl(px(S4)).child(mono(name).flex_1().text_size(px(12.))).child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child(note));
+        // A file or folder of the export, with an icon for which it is.
+        let file = |name: String, note: &'static str| {
+            let folder = name.ends_with('/');
+            div()
+                .flex()
+                .items_center()
+                .gap(px(S2))
+                .h(px(26.))
+                .pl(px(S5))
+                .child(icon(if folder { "folder-plain" } else { "file" }, 14.).text_color(color(theme::INK_3)))
+                .child(mono(name.trim_end_matches('/').to_string()).flex_1().text_size(px(12.)))
+                .child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child(note))
+        };
         let side = div()
             .flex_none()
             .w(px(320.))
@@ -237,7 +249,7 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_col()
-                    .child(mono(format!("{dest_name}/")).text_size(px(12.)).h(px(26.)))
+                    .child(div().flex().items_center().gap(px(S2)).h(px(26.)).child(icon("folder-plain", 14.).text_color(color(theme::INK_2))).child(mono(dest_name.clone()).text_size(px(12.))))
                     .child(file("level.dat".into(), ""))
                     .child(file("region/".into(), "pruned"))
                     .when(has_entities, |d| d.child(file("entities/".into(), "pruned")))
@@ -255,11 +267,14 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(S2))
-                    .child(self.export_everything_switch(cx))
-                    .child(div().text_size(px(13.)).text_color(color(theme::INK_2)).child("Include everything else"))
+                    .min_h(px(theme::CONTROL_H + 4.))
+                    // Label first, switch after, as in every form.
+                    .child(div().text_color(color(theme::INK_2)).child("Include everything else"))
                     .child(div().id("everything-help").child(icon("info", 14.).text_color(color(theme::INK_3))).tooltip(|_, cx| {
                         cx.new(|_| Tooltip("Off: only what PGM loads. On: also player data, stats, other dimensions and anything else in the world folder.".into())).into()
-                    })),
+                    }))
+                    .child(div().flex_1())
+                    .child(self.export_everything_switch(cx)),
             )
             .child(div().mt_auto().flex().flex_col().when(ready, |d| {
                 d.child(

@@ -73,6 +73,17 @@ pub const S6: f32 = 32.;
 pub const R: f32 = 6.;
 /// Height of inputs, buttons and selects.
 pub const CONTROL_H: f32 = 30.;
+/// Width of a box for a number or a duration, wherever one is typed.
+pub const NUM_W: f32 = 88.;
+/// The label column of a form on a page; nested forms narrow their labels by
+/// their indent, so every value starts on the same line.
+pub const LABEL_W: f32 = 176.;
+/// The label column of a form in a side panel (the region inspector).
+pub const PANEL_LABEL_W: f32 = 72.;
+/// How far a nested form is indented: its labels line up with its row's title.
+pub const INDENT: f32 = 40.;
+/// Space between groups of related rows; rows inside a group sit S1 apart.
+pub const GROUP_GAP: f32 = S4;
 
 pub fn rgb3(c: [u8; 3], alpha: f32) -> Hsla {
     let mut h: Hsla = gpui::rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32).into();
@@ -143,16 +154,20 @@ fn button_base(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) ->
     pressable(d, CONTROL_H)
 }
 
-/// A secondary action: text on a hairline.
 /// A low-key action, an accent icon and a label: "+ Rule", "+ Suggestions".
+/// Its padding hangs to the left, so the icon sits on the text line above it;
+/// give it `.ml(px(0.))` where it doesn't start a line.
 pub fn quiet_button(id: impl Into<gpui::ElementId>, icon_name: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex()
+        .flex_none()
         .items_center()
-        .gap(px(S1))
+        .gap(px(6.))
         .h(px(28.))
         .px(px(S2))
+        // Hang the padding, and the 2px of air inside the icon's own box.
+        .ml(px(-S2 - 2.))
         .rounded(px(R))
         .text_color(color(INK_2))
         .cursor_pointer()
@@ -233,13 +248,33 @@ pub fn swatch(c: Hsla) -> Div {
 
 /// A row of a definition list: name on the left, control on the right.
 pub fn field_row(name: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    labelled(name, 120., control)
+}
+
+/// A form row with a label column `w` wide: every form row is built from this.
+pub fn labelled(name: impl Into<SharedString>, w: f32, control: impl IntoElement) -> Div {
+    // The label sits on the control's first line, even when the control wraps.
     div()
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(S3))
-        .min_h(px(CONTROL_H))
-        .child(div().w(px(120.)).flex_none().text_color(color(INK_2)).child(name.into()))
-        .child(div().flex_1().min_w(px(0.)).child(control))
+        .min_h(px(CONTROL_H + 4.))
+        .child(field_label(name, w))
+        // The control gets the column's width (short ones keep their own size inside
+        // it); then the action slot every full-width field keeps, so all inputs end on one line.
+        .child(div().flex_1().min_w(px(0.)).min_h(px(CONTROL_H + 4.)).flex().items_center().gap(px(S2)).child(div().flex_1().min_w(px(0.)).child(control)).child(div().w(px(28.)).flex_none()))
+}
+
+/// The label of a form row.
+pub fn field_label(name: impl Into<SharedString>, w: f32) -> Div {
+    div().w(px(w)).h(px(CONTROL_H + 4.)).flex_none().flex().items_center().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color(INK_2)).child(name.into())
+}
+
+/// `capture-time` → `Capture time`: attribute names read as labels.
+pub fn sentence(name: &str) -> String {
+    let t = name.replace(['-', '_'], " ");
+    let mut c = t.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {

@@ -19,6 +19,14 @@ pub const ENTER_MS: u64 = 200;
 pub const EXIT_MS: u64 = ENTER_MS * 4 / 5;
 pub const STAGGER_MS: u64 = 30;
 pub const MOVE_MS: u64 = 240;
+/// The error shake of a field that refused its text.
+pub const SHAKE_MS: u64 = 360;
+
+/// The sideways offset of an error shake `t` of the way through: three
+/// swings that shrink to nothing.
+pub fn shake(t: f32) -> f32 {
+    (t * PI * 6.).sin() * 6. * (1. - t)
+}
 
 pub fn ease_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)

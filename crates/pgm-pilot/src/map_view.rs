@@ -484,9 +484,9 @@ impl Render for MapView {
             .child(MapElement { view: cx.entity() })
             .child(
                 chip(div().absolute().right(px(12.)).bottom(px(12.)).flex().gap(px(2.)))
-                    .child(theme::button("zoom-out", "−").on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / 1.5, cx))))
-                    .child(theme::button("zoom-fit", "Fit").on_click(cx.listener(|this, _, _, cx| this.fit_world(cx))))
-                    .child(theme::button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.5, cx)))),
+                    .child(theme::icon_button("zoom-out", "minus").tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Zoom out".into())).into()).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / 1.5, cx))))
+                    .child(theme::icon_button("zoom-fit", "zoom-fit").tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Fit the world".into())).into()).on_click(cx.listener(|this, _, _, cx| this.fit_world(cx))))
+                    .child(theme::icon_button("zoom-in", "plus").tooltip(|_, cx| cx.new(|_| crate::viewport::Tooltip("Zoom in".into())).into()).on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.5, cx)))),
             )
             .when_some(hover, |d, text| {
                 d.child(

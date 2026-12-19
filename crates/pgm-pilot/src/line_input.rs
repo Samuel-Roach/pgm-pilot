@@ -5,7 +5,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point, prelude::*, px, relative, size,
+    SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point, prelude::*, px, relative, size, AnimationExt as _,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -46,6 +46,13 @@ pub struct LineInput {
     drag_from: Option<usize>,
     /// Monospaced text, for ids and coordinates.
     pub mono: bool,
+    /// Says whether the text can be saved. Text it refuses isn't submitted:
+    /// the field shakes and shows red (and on blur goes back to what was saved).
+    pub validate: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    /// Showing the error state, until the text is next edited.
+    invalid: bool,
+    /// Counts rejections, so each one replays the shake.
+    shakes: u64,
 }
 
 impl LineInput {
@@ -66,6 +73,9 @@ impl LineInput {
             blur_sub: None,
             drag_from: None,
             mono: false,
+            validate: None,
+            invalid: false,
+            shakes: 0,
         }
     }
 
@@ -166,15 +176,41 @@ impl LineInput {
         cx.notify();
     }
     fn submit(&mut self, _: &InputSubmit, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit(window, cx);
+        let _ = self.commit(window, cx);
     }
 
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves the text, unless `validate` refuses it; then the field shakes.
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let empty = self.content.trim().is_empty();
+        if !empty && self.validate.as_ref().is_some_and(|v| !v(self.content.trim())) {
+            self.reject(cx);
+            return false;
+        }
+        self.invalid = false;
         self.committed = self.content.clone();
         if let Some(f) = self.on_submit.clone() {
             let text = self.content.clone();
             window.defer(cx, move |window, cx| f(text, window, cx));
         }
+        true
+    }
+
+    /// Shows the error state: a short shake and a red edge that fades after a moment.
+    pub fn reject(&mut self, cx: &mut Context<Self>) {
+        self.invalid = true;
+        self.shakes += 1;
+        let n = self.shakes;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.shakes == n && this.invalid {
+                    this.invalid = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Selects all the text, to type over it.
@@ -310,6 +346,7 @@ impl EntityInputHandler for LineInput {
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.clamp(r.map(|r| self.from16(r.start)..self.from16(r.end)).or(self.marked.clone()).unwrap_or(self.selected.clone()));
         let text = one_line(text);
+        self.invalid = false;
         self.content.replace_range(range.clone(), &text);
         let c = range.start + text.len();
         self.selected = c..c;
@@ -346,13 +383,17 @@ impl Render for LineInput {
         // this field isn't drawn any more (a tab switch).
         if self.blur_sub.is_none() {
             self.blur_sub = Some(cx.on_blur(&self.focus_handle, window, |this, window, cx| {
-                if this.commit_on_blur && this.content != this.committed {
-                    this.commit(window, cx);
+                if this.commit_on_blur && this.content != this.committed && !this.commit(window, cx) {
+                    // Refused: show what's saved again.
+                    this.content = this.committed.clone();
+                    this.selected = this.content.len()..this.content.len();
+                    cx.notify();
                 }
             }));
         }
         self.had_focus = focused;
-        div()
+        let edge = if self.invalid { color(crate::theme::ERR) } else if focused { color(crate::theme::ACCENT) } else { crate::theme::alpha(crate::theme::RAISED, 0.) };
+        let field = div()
             .key_context("LineInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -379,9 +420,17 @@ impl Render for LineInput {
             .rounded(px(crate::theme::R))
             .bg(color(crate::theme::RAISED))
             .border_1()
-            .border_color(if focused { color(crate::theme::ACCENT) } else { crate::theme::alpha(crate::theme::RAISED, 0.) })
-            .when(!focused, |d| d.hover(|s| s.bg(color(crate::theme::RAISED_2))))
-            .child(LineElement { input: cx.entity() })
+            .border_color(edge)
+            .when(self.invalid, |d| d.bg(crate::theme::alpha(crate::theme::ERR, 0.08)))
+            .when(!focused && !self.invalid, |d| d.hover(|s| s.bg(color(crate::theme::RAISED_2))))
+            .child(LineElement { input: cx.entity() });
+        if self.shakes == 0 {
+            return field.into_any_element();
+        }
+        // A rejection: a quick side-to-side shake that dies away.
+        field
+            .with_animation(("input-shake", self.shakes as usize), gpui::Animation::new(std::time::Duration::from_millis(crate::motion::SHAKE_MS)), |d, t| d.relative().left(px(crate::motion::shake(t))))
+            .into_any_element()
     }
 }
 
@@ -439,7 +488,8 @@ impl Element for LineElement {
             scroll = cursor;
         }
         scroll = scroll.min((line.width - room).max(px(0.))).max(px(0.));
-        if empty {
+        // Shown from its start while not being typed in.
+        if empty || !input.focus_handle.is_focused(window) {
             scroll = px(0.);
         }
         let left = bounds.left() - scroll;

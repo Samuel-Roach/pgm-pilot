@@ -19,6 +19,7 @@ mod block_textures;
 mod textures;
 mod theme;
 mod viewport;
+mod validate;
 mod workspace;
 
 use std::path::PathBuf;

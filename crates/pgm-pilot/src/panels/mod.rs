@@ -4,7 +4,7 @@
 pub(crate) mod export;
 mod meta;
 pub mod kit;
-mod modules;
+pub(crate) mod modules;
 pub(crate) mod outliner;
 mod prune;
 pub(crate) mod regions;

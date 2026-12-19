@@ -648,7 +648,14 @@ impl Workspace {
             let i = inp.read(cx);
             (i.content.trim().to_ascii_lowercase().replace(' ', "_"), i.focus_handle.is_focused(window))
         };
-        let mut col = div().relative().flex().flex_col().child(inp);
+        // The same shape as every item search: an icon box, then the field.
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().size(px(theme::CONTROL_H)).flex_none().flex().items_center().justify_center().rounded(px(R)).bg(color(theme::RAISED)).child(icon("search", 13.).text_color(color(theme::INK_3))))
+            .child(div().flex_1().min_w(px(0.)).child(inp));
+        let mut col = div().relative().flex().flex_col().child(row);
         if focused {
             let found: Vec<(&'static str, i64)> = crate::catalog::ENCHANTMENTS.iter().copied().filter(|(n, _)| !have.iter().any(|(h, _)| h == n) && (typed.is_empty() || n.contains(typed.as_str()))).collect();
             if !found.is_empty() {
@@ -698,7 +705,7 @@ impl Workspace {
                 .flex_col()
                 .gap(px(theme::S3))
                 .child(div().flex().flex_col().gap(px(2.)).child(theme::h2("Empty")).child(theme::label(slot_name(key))))
-                .child(field)
+                .child(theme::field_row("Material", field))
                 .into_any_element();
         };
         let path = it.path.clone();
@@ -739,29 +746,19 @@ impl Workspace {
             // Type the number, or step it with − and +.
             let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
             let start = it.amount;
+            // A whole number from 1 to a full stack; anything else shakes.
             let amount_input = self.module_input(format!("{path}@amount"), &start.to_string(), true, "1", window, cx, move |this, t, cx| {
-                match t.trim().parse::<i64>() {
-                    Ok(n) if n >= 1 => {
-                        if n > MAX_STACK {
-                            this.message = Some((format!("A stack holds at most {MAX_STACK}"), false));
-                        }
-                        this.set_amount(&p3, n.min(MAX_STACK), cx);
-                    }
-                    // Not a number: put the old one back.
-                    _ => {
-                        if let Some(i) = this.module_inputs.get(&format!("{p3}@amount")).cloned() {
-                            i.update(cx, |i, cx| i.set_content(&start.to_string(), cx));
-                        }
-                        cx.notify();
-                    }
+                if let Ok(n) = t.trim().parse::<i64>() {
+                    this.set_amount(&p3, n, cx);
                 }
             });
+            crate::panels::modules::checked(&amount_input, Some(std::rc::Rc::new(|s: &str| crate::validate::whole_in(s, 1, MAX_STACK))), cx);
             let stepper = div()
                 .flex()
                 .items_center()
                 .gap(px(theme::S1))
                 .child(theme::icon_button(SharedString::from(format!("dec-{path}")), "minus").on_click(cx.listener(move |this, _, _, cx| this.set_amount(&p1, (start - 1).max(1), cx))))
-                .child(div().w(px(56.)).child(amount_input))
+                .child(div().w(px(theme::NUM_W)).child(amount_input))
                 .child(theme::icon_button(SharedString::from(format!("inc-{path}")), "plus").on_click(cx.listener(move |this, _, _, cx| this.set_amount(&p2, (start + 1).min(MAX_STACK), cx))));
             rows = rows.child(theme::field_row("Amount", stepper));
         }
@@ -809,7 +806,7 @@ impl Workspace {
             );
         }
         let add = self.enchantment_field(&path, &list, window, cx);
-        rows = rows.child(div().flex().items_start().gap(px(theme::S3)).pt(px(theme::S2)).child(div().w(px(120.)).flex_none().pt(px(6.)).text_color(color(theme::INK_2)).child("Enchantments")).child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(theme::S1)).child(ench).child(add)));
+        rows = rows.child(theme::field_row("Enchantments", div().flex().flex_col().gap(px(theme::S1)).child(ench).child(add)));
 
         // Anything else set on it, as ordinary fields.
         let handled = ["slot", "material", "amount", "unbreakable", "team-color", "enchantment"];
@@ -848,20 +845,7 @@ impl Workspace {
         let open = self.module_popup.as_deref() == Some(key.as_str());
         let exiting = !open && self.popup_exit.as_deref() == Some(key.as_str());
         let k = key.clone();
-        let trigger = div()
-            .id(SharedString::from(format!("prop-{path}")))
-            .flex()
-            .items_center()
-            .gap(px(theme::S1))
-            .h(px(28.))
-            .px(px(theme::S2))
-            .rounded(px(R))
-            .text_color(color(theme::INK_2))
-            .cursor_pointer()
-            .hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK)))
-            .child(icon("plus", 14.).text_color(color(theme::INK_2)))
-            .child("Property")
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
+        let trigger = theme::quiet_button(SharedString::from(format!("prop-{path}")), "plus", "Property").on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
         let mut wrap = div().relative().flex().child(trigger);
         if open || exiting {
             let menu = div()
@@ -884,7 +868,7 @@ impl Workspace {
                         .py(px(6.))
                         .cursor_pointer()
                         .hover(|s| s.bg(color(theme::RAISED_2)))
-                        .child(div().child(f.name))
+                        .child(div().child(theme::sentence(f.name)))
                         .when(!f.about.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child(f.about)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.module_pending.insert(k.clone());

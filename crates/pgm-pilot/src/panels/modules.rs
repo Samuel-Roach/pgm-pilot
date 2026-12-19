@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
 use pgm_xml::edit::{append_child, remove_attr, set_attr, set_text};
 use pgm_xml::model;
 use pgm_xml::pgm::{FeatureIndex, Namespace};
@@ -272,6 +272,22 @@ fn swatch_of(kind: Kind, name: &str) -> Option<[u8; 3]> {
 /// What PGM does when an on/off setting isn't written.
 pub(crate) fn bool_default(attr: &str) -> bool {
     matches!(attr, "show" | "required" | "craftable" | "discard-potion-bottles" | "repairable" | "sound" | "protect")
+}
+
+/// Ids, references, numbers and coordinates are typed in the mono face.
+pub(crate) fn mono_field(kind: Kind, name: &str) -> bool {
+    name == "id" || !matches!(kind, Kind::Text | Kind::Material | Kind::Materials)
+}
+
+/// Gives an input its check, the first time it's drawn.
+pub(crate) fn checked(inp: &Entity<LineInput>, check: Option<crate::validate::Check>, cx: &mut App) {
+    if let Some(check) = check {
+        inp.update(cx, |i, _| {
+            if i.validate.is_none() {
+                i.validate = Some(check);
+            }
+        });
+    }
 }
 
 pub(crate) fn menu() -> gpui::Div {
@@ -595,18 +611,16 @@ impl Workspace {
 
     pub(crate) fn render_field(&mut self, path: &str, field_name: &str, value: Option<&str>, spec: Option<&'static Field>, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let kind = spec.map(|f| f.kind).unwrap_or(Kind::Text);
+        // Numbers and durations take a short box, the same everywhere.
+        let compact = crate::validate::is_compact(kind, field_name) && options(kind, ids).is_none();
         let key = format!("{path}@{field_name}");
         let about = spec.map(|f| f.about).unwrap_or("");
         let (p, a) = (path.to_string(), field_name.to_string());
         let group = SharedString::from(format!("f-{key}"));
-        let name_el = div()
+        // Nested forms narrow their labels by their indent: values all start on one line.
+        let label_w = (self.field_label_w - self.field_indent).max(72.);
+        let name_el = theme::field_label(theme::sentence(field_name), label_w)
             .id(SharedString::from(format!("label-{key}")))
-            .w(px(self.field_label_w))
-            .flex_none()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_color(color(theme::INK_2))
-            .child(field_name.replace('-', " "))
             .when(!about.is_empty(), |d| {
                 let tip = SharedString::from(about);
                 d.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
@@ -655,9 +669,11 @@ impl Workspace {
                 .into_any_element(),
             (_, Some(opts)) => self.render_picker(&key, &p, &a, kind, value, opts, cx),
             _ => {
-                let placeholder = if about.is_empty() { kind_hint(kind).to_string() } else { about.to_string() };
+                let placeholder = if compact { kind_hint(kind).to_string() } else if about.is_empty() { kind_hint(kind).to_string() } else { about.to_string() };
                 let (p2, a2) = (p.clone(), a.clone());
-                self.module_input(key.clone(), value.unwrap_or(""), !matches!(kind, Kind::Text | Kind::Material), &placeholder, window, cx, move |this, text, cx| this.set_module_attr(&p2, &a2, &text, cx)).into_any_element()
+                let inp = self.module_input(key.clone(), value.unwrap_or(""), mono_field(kind, field_name), &placeholder, window, cx, move |this, text, cx| this.set_module_attr(&p2, &a2, &text, cx));
+                checked(&inp, crate::validate::for_field(kind, field_name), cx);
+                inp.into_any_element()
             }
         };
         let removable = value.is_some();
@@ -676,63 +692,47 @@ impl Workspace {
                 }
             }));
         let pulse = self.pulse.as_deref() == Some(key.as_str());
-        // A switch keeps its action right beside it: remove when set, else what it falls back to.
-        if kind == Kind::Bool {
-            let action: AnyElement = if value.is_some() {
-                div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(remove).into_any_element()
-            } else {
-                let from_parent = self.inherited_attr(&p, &a, cx).is_some();
-                div()
-                    .opacity(0.)
-                    .group_hover(group.clone(), |s| s.opacity(1.))
-                    .text_size(px(12.))
-                    .text_color(color(theme::INK_3))
-                    .child(if from_parent { "from all" } else { "default" })
-                    .into_any_element()
-            };
-            return div()
-                .id(SharedString::from(format!("field-{key}")))
-                .group(group.clone())
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(theme::S3))
-                .min_h(px(theme::CONTROL_H + 4.))
-                .child(name_el)
-                .child(div().flex().items_center().gap(px(theme::S2)).child(widget).child(action))
-                .when(pulse, |d| d.child(div().absolute().left(px(-12.)).top(px(15.)).size(px(6.)).child(motion::pulse_ring(SharedString::from(format!("pulse-{key}-{}", self.seq)), color(theme::ACCENT), 6.))))
-                .into_any_element();
-        }
+        // Every control keeps its action right beside it: remove when set (or
+        // cancel while being added); an unset switch says what it falls back to.
+        let action: AnyElement = if bare_switch {
+            let from_parent = self.inherited_attr(&p, &a, cx).is_some();
+            div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).text_size(px(12.)).text_color(color(theme::INK_3)).child(if from_parent { "from all" } else { "default" }).into_any_element()
+        } else {
+            div().opacity(if removable { 0. } else { 1. }).group_hover(group.clone(), |s| s.opacity(1.)).child(remove).into_any_element()
+        };
+        // Full-width controls fill the column; short ones (switches, numbers) keep their size.
+        let fill = kind != Kind::Bool && !compact;
+        let control = if fill { div().flex_1().min_w(px(0.)).child(widget) } else if compact { div().w(px(theme::NUM_W)).flex_none().child(widget) } else { div().flex_none().child(widget) };
         div()
             .id(SharedString::from(format!("field-{key}")))
-            .group(group.clone())
+            .group(group)
             .relative()
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(theme::S3))
             .min_h(px(theme::CONTROL_H + 4.))
             .child(name_el)
-            .child(div().flex_1().min_w(px(0.)).child(widget))
-            // Actions stay out of sight until the row is hovered.
-            .when(!bare_switch, |d| d.child(div().opacity(if removable { 0. } else { 1. }).group_hover(group, |s| s.opacity(1.)).child(remove)))
-            .when(bare_switch, |d| d.child(div().w(px(28.))))
+            .child(div().flex_1().min_w(px(0.)).min_h(px(theme::CONTROL_H + 4.)).flex().items_center().gap(px(theme::S2)).child(control).child(action))
             .when(pulse, |d| d.child(div().absolute().left(px(-12.)).top(px(15.)).size(px(6.)).child(motion::pulse_ring(SharedString::from(format!("pulse-{key}-{}", self.seq)), color(theme::ACCENT), 6.))))
             .into_any_element()
     }
 
     /// The fields of an element: those set, those being added, its text and a menu for the rest.
     pub(crate) fn render_fields(&mut self, row: &Row, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut body = div().flex().flex_col();
         let parent = row.parent.as_deref();
         // One fixed order, the schema's, set or not: flipping a switch or
         // removing a setting never moves a row. Every on/off setting shows (at
-        // its default when unset), as do fields being added.
+        // its default when unset), as do fields being added. Rows are grouped by
+        // what they are: what names it, what it holds, then its switches.
         let fields: &'static [Field] = schema::element(parent, &row.name).map(|e| e.fields).or_else(|| schema::module(&row.name).map(|_| schema::module_fields(&row.name))).unwrap_or(&[]);
+        let mut groups: [Vec<AnyElement>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let group_of = |name: &str, kind: Kind| if matches!(name, "id" | "name") { 0 } else if kind == Kind::Bool { 2 } else { 1 };
         for f in fields {
+            let g = group_of(f.name, f.kind);
             match row.attrs.iter().find(|(n, _)| n == f.name) {
-                Some((name, value)) => body = body.child(self.render_field(&row.path, name, Some(value), Some(f), ids, window, cx)),
+                Some((name, value)) => groups[g].push(self.render_field(&row.path, name, Some(value), Some(f), ids, window, cx)),
                 None if f.kind == Kind::Bool || self.module_pending.contains(&format!("{}@{}", row.path, f.name)) => {
-                    body = body.child(self.render_field(&row.path, f.name, None, Some(f), ids, window, cx));
+                    groups[g].push(self.render_field(&row.path, f.name, None, Some(f), ids, window, cx));
                 }
                 None => {}
             }
@@ -740,23 +740,34 @@ impl Workspace {
         // Attributes the schema doesn't know, as they're written.
         for (name, value) in row.attrs.iter().filter(|(n, _)| !fields.iter().any(|f| f.name == n)) {
             let spec = schema::field(parent, &row.name, name);
-            body = body.child(self.render_field(&row.path, name, Some(value), spec, ids, window, cx));
+            let g = group_of(name, spec.map(|f| f.kind).unwrap_or(Kind::Text));
+            groups[g].push(self.render_field(&row.path, name, Some(value), spec, ids, window, cx));
         }
         if let Some((text, kind)) = &row.text {
             let key = format!("{}#text", row.path);
             let p = row.path.clone();
+            let compact = crate::validate::is_compact(*kind, "");
             let widget: AnyElement = match options(*kind, ids) {
                 Some(opts) => self.render_picker(&key, &row.path, "#text", *kind, Some(text), opts, cx),
                 None if *kind == Kind::Material => {
                     let p = p.clone();
                     self.material_field(key.clone(), text, window, cx, move |this, m, cx| this.set_module_text(&p, &m, cx))
                 }
-                None => self.module_input(key.clone(), text, *kind != Kind::Text, kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx)).into_any_element(),
+                None => {
+                    let inp = self.module_input(key.clone(), text, mono_field(*kind, ""), kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx));
+                    checked(&inp, crate::validate::for_field(*kind, ""), cx);
+                    inp.into_any_element()
+                }
             };
-            body = body.child(div().flex().items_center().gap(px(theme::S3)).min_h(px(theme::CONTROL_H + 4.)).child(div().w(px(120.)).flex_none().text_color(color(theme::INK_2)).child("value")).child(div().flex_1().min_w(px(0.)).child(widget)).child(div().w(px(28.))));
+            let control = if compact { div().w(px(theme::NUM_W)).child(widget) } else { div().flex_1().min_w(px(0.)).child(widget) };
+            groups[1].push(theme::labelled("Value", (self.field_label_w - self.field_indent).max(72.), control).into_any_element());
+        }
+        let mut body = div().flex().flex_col().gap(px(theme::GROUP_GAP));
+        for g in groups.into_iter().filter(|g| !g.is_empty()) {
+            body = body.child(div().flex().flex_col().children(g));
         }
         let unset: Vec<&'static Field> = row.unset.iter().copied().filter(|f| f.kind != Kind::Bool).collect();
-        body.child(div().pt(px(theme::S1)).child(self.add_property_menu(&row.path, &unset, cx)))
+        body.child(self.add_property_menu(&row.path, &unset, cx))
     }
 
     pub(crate) fn render_row(&mut self, row: &Row, depth: usize, default_open: bool, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -826,7 +837,7 @@ impl Workspace {
             .child(motion::chevron(SharedString::from(format!("chev-{}-{open}", row.path)), open, color(theme::INK_3)))
             .when_some(row.swatch, |d, c| d.child(theme::swatch(rgb3(c, 1.))))
             // The title keeps its room; the summary gives way first.
-            .child(div().flex_shrink(1.).min_w(px(40.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(row.label.clone()))
+            .child(div().flex_none().max_w(px(360.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(row.label.clone()))
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color(theme::INK_3)).child(row.summary.clone()))
             .child(
                 div()
@@ -865,7 +876,10 @@ impl Workspace {
             }));
         let mut out = div().flex().flex_col().child(header);
         if open {
-            let mut body = div().flex().flex_col().gap(px(theme::S2)).pl(px(30.)).pr(px(theme::S2)).pb(px(theme::S4));
+            // The body's labels line up with this row's title; nested values
+            // still start on the page's one value line (see render_field).
+            let mut body = div().flex().flex_col().gap(px(theme::GROUP_GAP)).pl(px(theme::INDENT)).pb(px(theme::S5));
+            self.field_indent += theme::INDENT;
             if row.name == "kit" {
                 body = body.child(self.render_fields(row, ids, window, cx)).child(self.render_kit(row, ids, window, cx));
             } else {
@@ -884,6 +898,7 @@ impl Workspace {
                     body = body.child(self.add_buttons(&row.path, &row.name, row.addable, cx));
                 }
             }
+            self.field_indent -= theme::INDENT;
             // The body is revealed under a mask: it slides out from beneath the header.
             out = out.child(div().overflow_hidden().child(motion::enter(body, SharedString::from(format!("body-{}-{}", row.path, open)), -8.)));
         }
@@ -900,7 +915,8 @@ impl Workspace {
         if names.len() > 10 {
             return self.add_menu(path, parent_name, names, cx);
         }
-        div().flex().flex_wrap().gap(px(theme::S1)).children(names.iter().map(|&n| {
+        // The row hangs its padding, so the first "+" sits on the text line.
+        div().flex().flex_wrap().gap(px(theme::S1)).ml(px(-theme::S2 - 2.)).children(names.iter().map(|&n| {
             let label = schema::element(Some(parent_name), n).map(|s| s.label).unwrap_or(n);
             let p = path.to_string();
             div()
@@ -915,6 +931,7 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK)))
                 .active(|s| s.opacity(0.8))
+                .gap(px(6.))
                 .child(icon("plus", 14.).text_color(color(theme::ACCENT)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.add_module_child(&p, n, cx)))
@@ -1027,7 +1044,8 @@ impl Workspace {
                             .tooltip(|_, cx| cx.new(|_| Tooltip("Set here, an option applies to every one below unless it sets its own.".into())).into()),
                     );
                 }
-                col = col.child(self.render_fields(c, &ids, window, cx));
+                // In by the rows' own padding, so actions line up with the rows' actions.
+                col = col.child(self.render_fields(c, &ids, window, cx).pr(px(theme::S2)));
             }
             let default_open = c.children.len() <= 3;
             let mut list = div().flex().flex_col();

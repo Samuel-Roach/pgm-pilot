@@ -204,43 +204,19 @@ impl Workspace {
             // One slot: the count, which the eye takes over on hover (and keeps while the folder is hidden).
             .child({
                 let hidden = self.prefs.folders.get(fi).is_some_and(|f| f.hidden);
-                div()
-                    .relative()
-                    .w(px(24.))
-                    .h(px(22.))
-                    .flex_none()
-                    .child(
-                        mono(count.to_string())
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .pr(px(2.))
-                            .text_size(px(11.))
-                            .text_color(color(theme::INK_3))
-                            .when(hidden, |d| d.opacity(0.))
-                            .when(!hidden, |d| d.group_hover(g.clone(), |s| s.opacity(0.))),
-                    )
-                    .child(
-                        div()
-                            .id(("folder-eye", fi))
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(theme::R))
-                            .opacity(if hidden { 1. } else { 0. })
-                            .group_hover(g.clone(), |s| s.opacity(1.))
-                            .hover(|s| s.bg(color(theme::RAISED_2)))
-                            .child(motion::icon_in(icon(if hidden { "eye-off" } else { "eye" }, 13.).text_color(color(theme::INK_2)), SharedString::from(format!("folder-eye-{fi}-{hidden}"))))
-                            .tooltip(move |_, cx| cx.new(|_| Tooltip(if hidden { "Show this folder's regions".into() } else { "Hide this folder's regions from the view".into() })).into())
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.toggle_folder_hidden(fi, w, cx);
-                            })),
-                    )
+                eye_slot(
+                    &g,
+                    hidden,
+                    count_mark(count),
+                    div()
+                        .id(("folder-eye", fi))
+                        .child(motion::icon_in(icon(if hidden { "eye-off" } else { "eye" }, 13.).text_color(color(theme::INK_2)), SharedString::from(format!("folder-eye-{fi}-{hidden}"))))
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(if hidden { "Show this folder's regions".into() } else { "Hide this folder's regions from the view".into() })).into())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.toggle_folder_hidden(fi, w, cx);
+                        })),
+                )
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
@@ -356,29 +332,27 @@ impl Workspace {
                     }))
                     .into_any_element()
             } else {
-                theme::swatch(rgb3(it.color, 1.)).into_any_element()
+                div().w(px(14.)).flex_none().flex().justify_center().child(theme::swatch(rgb3(it.color, 1.))).into_any_element()
             })
             .child(div().flex_shrink(1.).min_w(px(40.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(it.id.clone()))
-            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_right().font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK_3)).child(it.kind.clone()))
+            .child(div().flex_1())
+            // One slot: the region's kind as an icon, which the eye takes over on hover.
             .child({
                 let id = id.clone();
-                div()
-                    .id(("rrow-eye", i))
-                    .size(px(22.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(theme::R))
-                    .opacity(if hidden { 1. } else { 0. })
-                    .group_hover(g.clone(), |s| s.opacity(1.))
-                    .hover(|s| s.bg(color(theme::RAISED_2)))
-                    .child(motion::icon_in(icon(if hidden { "eye-off" } else { "eye" }, 13.).text_color(color(theme::INK_2)), SharedString::from(format!("rrow-eye-{i}-{hidden}"))))
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(if hidden { "Show in the view".into() } else { "Hide from the view".into() })).into())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        this.toggle_region_hidden(&id, w, cx);
-                    }))
+                let kind_tip = SharedString::from(it.kind.clone());
+                eye_slot(
+                    &g,
+                    hidden,
+                    kind_mark(&it.kind),
+                    div()
+                        .id(("rrow-eye", i))
+                        .child(motion::icon_in(icon(if hidden { "eye-off" } else { "eye" }, 13.).text_color(color(theme::INK_2)), SharedString::from(format!("rrow-eye-{i}-{hidden}"))))
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(if hidden { "Show in the view".into() } else { format!("{kind_tip} · hide from the view").into() })).into())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.toggle_region_hidden(&id, w, cx);
+                        })),
+                )
             })
             .on_mouse_down(MouseButton::Right, cx.listener({
                 let id = id.clone();
@@ -792,4 +766,39 @@ fn menu_item(id: impl Into<gpui::ElementId>, ic: &'static str, text: impl Into<S
 
 fn menu_divider() -> gpui::Div {
     div().my(px(4.)).h(px(1.)).bg(color(theme::HAIRLINE))
+}
+
+/// A slot at the end of an outliner row: `resting` (a count or a kind icon)
+/// shows until the row is hovered, when the eye takes its place. While hidden,
+/// the eye stays.
+pub(crate) fn eye_slot(g: &SharedString, hidden: bool, resting: gpui::Div, eye: gpui::Stateful<gpui::Div>) -> gpui::Div {
+    div()
+        .relative()
+        .w(px(24.))
+        .h(px(22.))
+        .flex_none()
+        .child(resting.absolute().inset_0().flex().items_center().justify_end().when(hidden, |d| d.opacity(0.)).when(!hidden, |d| d.group_hover(g.clone(), |s| s.opacity(0.))))
+        .child(
+            eye.absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::R))
+                .cursor_pointer()
+                .opacity(if hidden { 1. } else { 0. })
+                .group_hover(g.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(color(theme::RAISED_2))),
+        )
+}
+
+/// A count, set flush right with the slot's edge.
+pub(crate) fn count_mark(n: usize) -> gpui::Div {
+    div().child(mono(n.to_string()).pr(px(2.)).text_size(px(11.)).text_color(color(theme::INK_3)))
+}
+
+/// An outliner row's kind as an icon. The icon's box has a little air on its
+/// right, so it sits flush with the slot's edge to line up with the counts.
+pub(crate) fn kind_mark(kind: &str) -> gpui::Div {
+    div().child(icon(crate::panels::regions::kind_icon(kind), 14.).text_color(color(theme::INK_3)))
 }

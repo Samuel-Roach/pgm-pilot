@@ -43,10 +43,6 @@ const DOCK_MIN: f32 = 1180.;
 /// Below this width the section list folds into a menu.
 const NAV_MIN: f32 = 760.;
 
-fn field(name: &'static str, input: AnyElement) -> gpui::Div {
-    div().flex().flex_col().gap(px(6.)).flex_1().min_w(px(0.)).child(theme::field_title(name)).child(input)
-}
-
 fn group(title: &'static str) -> gpui::Div {
     div().flex().flex_col().gap(px(S3)).child(theme::h2(title))
 }
@@ -89,6 +85,9 @@ impl Workspace {
         };
         let width = f32::from(window.viewport_size().width);
         let narrow = width < NAV_MIN;
+        // Narrow windows give labels less room, so values keep theirs.
+        self.field_label_w = if width < 560. { 112. } else { theme::LABEL_W };
+        let lw = self.field_label_w;
         let current = self.meta_section.clone();
         // Inputs for what each contributor did, made before the document is borrowed below.
         let contributors: Vec<(String, String)> = {
@@ -212,21 +211,26 @@ impl Workspace {
                     .group(g.clone())
                     .flex()
                     .items_center()
-                    .gap(px(S3))
+                    .flex_wrap()
+                    .gap_x(px(S3))
+                    .py(px(S1))
                     .min_h(px(40.))
                     .child(icon("user", 16.).text_color(color(theme::INK_3)))
                     .child(div().flex_1().min_w(px(80.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
-                    // Fixed columns, so the role switch never moves.
-                    .child(div().w(px(200.)).flex_none().children(contribution))
+                    // Fixed columns, so the role switch never moves; narrow windows drop
+                    // the note column and let the switch wrap under the name.
+                    .when(!narrow, |d| d.child(div().w(px(200.)).flex_none().children(contribution)))
                     .child(div().flex_none().child(role))
                     .child(
                         div()
                             .id(("uuid", i))
+                            .w(px(14.))
+                            .flex_none()
                             .child(icon(if has_uuid { "link" } else { "warning" }, 14.).text_color(color(if has_uuid { theme::INK_3 } else { theme::WARN })))
                             .tooltip(move |_, cx| cx.new(|_| Tooltip(if has_uuid { "Linked by UUID".into() } else { "No UUID: PGM can't link this name to an account".into() })).into()),
                     )
                     .child(
-                        div().opacity(0.).group_hover(g, |s| s.opacity(1.)).child(
+                        div().w(px(28.)).flex_none().opacity(0.).group_hover(g, |s| s.opacity(1.)).child(
                             theme::danger_icon_button(("remove-person", i), "trash")
                                 .tooltip(|_, cx| cx.new(|_| Tooltip("Remove".into())).into())
                                 .on_click(cx.listener(move |this, _, _, cx| this.edit_doc(cx, |doc| vec![model::remove_person(doc, el)]))),
@@ -238,22 +242,32 @@ impl Workspace {
                 .flex_col()
                 .gap(px(S5))
                 .child(h1("Map info"))
-                .child(div().flex().flex_wrap().gap(px(S3)).child(div().flex_1().min_w(px(220.)).child(field("Name", input_of("name")))).child(div().w(px(120.)).child(field("Version", input_of("version")))).child(div().w(px(160.)).child(field("Created", date_picker(self, meta.created.as_deref(), cx)))))
-                .child(field("Objective", input_of("objective")))
-                .child(field("Gamemode", gm.into_any_element()))
+                // One label column and one value line, as on every module page: what it's
+                // called and played as, then its version and date.
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::GROUP_GAP))
+                        .pr(px(theme::S2))
+                        .child(div().flex().flex_col().child(theme::labelled("Name", lw, input_of("name"))).child(theme::labelled("Objective", lw, input_of("objective"))).child(theme::labelled("Gamemode", lw, div().flex_1().child(gm))))
+                        .child(div().flex().flex_col().child(theme::labelled("Version", lw, div().w(px(theme::NUM_W)).child(input_of("version")))).child(theme::labelled("Created", lw, div().w(px(176.)).child(date_picker(self, meta.created.as_deref(), cx))))),
+                )
                 .child(
                     group("People")
                         .child(div().flex().flex_col().children(people.enumerate().map(|(i, p)| div().when(i > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE))).child(p))))
                         .child({
                             let as_c = self.add_as_contributor;
+                            // The same columns as a person's row: the role switch lines up with theirs.
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap(px(S2))
-                                .child(div().w(px(260.)).child(self.author_input.clone()))
-                                .child(div().text_color(color(theme::INK_3)).child("as"))
+                                .gap(px(S3))
+                                .pt(px(S2))
+                                .child(div().flex_1().min_w(px(160.)).child(self.author_input.clone()))
                                 .child({
-                                    let mut seg = div().flex().p(px(2.)).gap(px(2.)).rounded(px(R)).bg(color(theme::RAISED));
+                                    let mut seg = div().flex().flex_none().p(px(2.)).gap(px(2.)).rounded(px(R)).bg(color(theme::RAISED));
                                     for (text, c) in [("Author", false), ("Contributor", true)] {
                                         seg = seg.child(chip(SharedString::from(format!("add-as-{text}")), text, c == as_c).on_click(cx.listener(move |this, _, _, cx| {
                                             this.add_as_contributor = c;
@@ -262,6 +276,8 @@ impl Workspace {
                                     }
                                     seg
                                 })
+                                .child(div().w(px(14.)).flex_none())
+                                .child(div().w(px(28.)).flex_none())
                         }),
                 );
 
@@ -331,7 +347,7 @@ impl Workspace {
                                 .h(px(28.))
                                 .child(mono(d.id.clone()).flex_1().min_w(px(0.)).text_size(px(12.)))
                                 .child(div().w(px(80.)).text_color(color(theme::INK_2)).child(kind))
-                                .when(refs.is_empty(), |d| d.child(div().w(px(70.)).text_right().text_color(color(theme::WARN)).child("unused"))),
+                                .child(div().id(SharedString::from(format!("unused-{}", d.id))).w(px(28.)).flex().justify_center().when(refs.is_empty(), |d| d.child(icon("warning", 14.).text_color(color(theme::WARN))).tooltip(|_, cx| cx.new(|_| Tooltip("Not used anywhere".into())).into()))),
                         )
                         .children(uses),
                 );
@@ -383,8 +399,8 @@ impl Workspace {
                 .child(div().w(px(110.)).child("Id"))
                 .child(div().flex_1().min_w(px(80.)).child("Name"))
                 .child(div().w(px(150.)).child("Colour"))
-                .child(div().w(px(64.)).child("Max"))
-                .child(div().w(px(64.)).child("Overfill"))
+                .child(div().w(px(theme::NUM_W)).child("Max"))
+                .child(div().w(px(theme::NUM_W)).child("Overfill"))
                 .child(div().w(px(28.)));
             let mut rows = div().flex().flex_col().child(header);
             for (i, (id, path, col, _)) in team_rows.iter().enumerate() {
@@ -395,6 +411,7 @@ impl Workspace {
                 // The id is renamed everywhere it's used (spawns, filters, objectives).
                 let pid = path.clone();
                 let id_field = self.module_input(format!("{path}@id"), id, true, "team id", window, cx, move |this, t, cx| this.set_module_attr(&pid, "id", &t, cx));
+                super::modules::checked(&id_field, crate::validate::for_field(schema::Kind::Text, "id"), cx);
                 rows = rows.child(motion::stagger(
                     div()
                         .id(SharedString::from(format!("team-row-{id}")))
@@ -407,8 +424,8 @@ impl Workspace {
                         .child(div().id(SharedString::from(format!("team-id-{id}"))).w(px(110.)).flex_none().child(id_field).tooltip(|_, cx| cx.new(|_| Tooltip("Renames the team everywhere the map uses it".into())).into()))
                         .child(div().flex_1().min_w(px(80.)).child(inputs[0].clone()))
                         .child(div().w(px(150.)).child(picker))
-                        .child(div().w(px(64.)).child(inputs[2].clone()))
-                        .child(div().w(px(64.)).child(inputs[3].clone()))
+                        .child(div().w(px(theme::NUM_W)).flex_none().child(inputs[2].clone()))
+                        .child(div().w(px(theme::NUM_W)).flex_none().child(inputs[3].clone()))
                         .child(
                             div().opacity(0.).group_hover(g, |s| s.opacity(1.)).child(
                                 theme::danger_icon_button(SharedString::from(format!("rm-team-{id}")), "trash")
@@ -426,25 +443,7 @@ impl Workspace {
                 .gap(px(S4))
                 .child(div().flex().items_baseline().gap(px(S3)).child(h1("Teams")).when(total > 0, |d| d.child(label(format!("up to {total} players")))))
                 .child(rows)
-                .child(
-                    div().flex().child(
-                        div()
-                            .id("add-team")
-                            .flex()
-                            .items_center()
-                            .gap(px(theme::S1))
-                            .h(px(28.))
-                            .px(px(S2))
-                            .rounded(px(R))
-                            .text_color(color(theme::INK_2))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK)))
-                            .active(|s| s.opacity(0.8))
-                            .child(icon("plus", 14.).text_color(color(theme::ACCENT)))
-                            .child("Team")
-                            .on_click(cx.listener(|this, _, _, cx| this.add_team(cx))),
-                    ),
-                )
+                .child(div().flex().child(theme::quiet_button("add-team", "plus", "Team").on_click(cx.listener(|this, _, _, cx| this.add_team(cx)))))
         };
 
         // The section list.
@@ -594,14 +593,15 @@ impl Workspace {
         });
         let main = div()
             .id("meta-main")
+            .track_scroll(&self.meta_scroll)
             .relative()
             .flex_1()
             .min_w(px(0.))
             .h_full()
             .overflow_y_scroll()
-            .child(div().absolute().top(px(if narrow { S4 } else { 32. })).right(px(S4)).child(xml_toggle))
             .child(
                 div()
+                    .relative()
                     .max_w(px(880.))
                     .px(px(if narrow { S4 } else { 40. }))
                     .py(px(if narrow { S4 } else { 32. }))
@@ -609,7 +609,9 @@ impl Workspace {
                     .flex_col()
                     .gap(px(S5))
                     .children(nav_toggle.map(|t| div().flex().child(t)))
-                    .child(motion::enter(div().child(body), SharedString::from(format!("section-{current}")), 8.)),
+                    .child(motion::enter(div().child(body), SharedString::from(format!("section-{current}")), 8.))
+                    // On the page's right edge, level with its title, beside any page actions.
+                    .child(div().absolute().top(px(if narrow { S4 } else { 32. })).right(px(if narrow { S4 } else { 40. + S2 })).child(xml_toggle)),
             );
 
         // map.xml: docked when there's room, floating over the forms when not.

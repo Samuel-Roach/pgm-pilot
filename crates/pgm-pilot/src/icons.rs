@@ -49,6 +49,13 @@ const ICONS: &[(&str, &str)] = &[
     ("union", r#"<path fill="black" stroke="none" d="M12 6.8A6 6 0 1 0 12 17.2A6 6 0 1 0 12 6.8Z"/>"#),
     ("subtract", r#"<path fill="black" stroke="none" d="M12 6.8A6 6 0 1 0 12 17.2A6 6 0 0 1 12 6.8Z"/><path stroke-width="1.5" d="M15 12m-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0"/>"#),
     ("intersect", r#"<path stroke-width="1.5" d="M9 12m-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0"/><path stroke-width="1.5" d="M15 12m-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0"/><path fill="black" stroke="none" d="M12 6.8A6 6 0 0 1 12 17.2A6 6 0 0 1 12 6.8Z"/>"#),
+    // Region kinds without a shape of their own.
+    ("negative", r#"<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z"/>"#),
+    ("translate", r#"<path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/>"#),
+    ("half", r#"<rect x="4" y="4" width="16" height="16" rx="2"/><path fill="black" stroke="none" d="M6 4h6v16H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/>"#),
+    ("flag", r#"<path d="M5 21V4M5 4h12l-3 4 3 4H5"/>"#),
+    ("zoom-fit", r#"<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M9 9h6v6H9z"/>"#),
+    ("file", r#"<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>"#),
     ("copy", r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#),
     ("rotate", r#"<path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v4h-4"/>"#),
     ("flip-x", r#"<path d="M12 3v18M9 7 4 17h5zM15 7l5 10h-5z"/>"#),
