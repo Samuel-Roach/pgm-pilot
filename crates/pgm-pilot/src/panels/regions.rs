@@ -16,9 +16,9 @@ use crate::workspace::{DockTab, Mode, Problem, View, Workspace};
 
 pub(crate) struct Row {
     pub(crate) element: NodeId,
-    label: String,
-    kind: String,
-    color: [u8; 3],
+    pub(crate) label: String,
+    pub(crate) kind: String,
+    pub(crate) color: [u8; 3],
 }
 
 const OBJECTIVES: &[&str] = &["wool", "destroyable", "core", "flag", "control-point", "hill", "payload", "monument"];
@@ -78,6 +78,7 @@ pub fn role_name(role: Role) -> &'static str {
         Role::ObserverSpawn => "Observer spawn",
         Role::Objective => "Objective",
         Role::Protection => "Protected area",
+        Role::KitArea => "Kit area",
         Role::Other => "No role yet",
     }
 }
@@ -155,6 +156,8 @@ impl Workspace {
             )
             // Details settle in afresh for each selection.
             .child(motion::enter(inspector, SharedString::from(format!("insp-{}", self.selection.as_ref().map(|s| format!("{}{:?}", s.kind, s.id)).unwrap_or_default())), 6.))
+            .children(self.render_region_context(cx))
+            .children(self.render_folder_context(cx))
             .into_any_element()
     }
 
@@ -183,8 +186,22 @@ impl Workspace {
         let shapes = model::shapes(doc);
         let colors = model::team_colors(doc).into_iter().map(|(t, c)| (t, model::chat_color(&c))).collect();
         let _ = vp;
-        for (gi, (group, rows)) in outliner_groups(doc, &shapes, &colors).into_iter().enumerate() {
-            let rows: Vec<Row> = rows.into_iter().filter(|r| filter.is_empty() || r.label.to_lowercase().contains(&filter) || r.kind.contains(&filter)).collect();
+        let groups: Vec<(&'static str, Vec<Row>)> = outliner_groups(doc, &shapes, &colors)
+            .into_iter()
+            .map(|(g, rows)| (g, rows.into_iter().filter(|r| filter.is_empty() || r.label.to_lowercase().contains(&filter) || r.kind.contains(&filter)).collect()))
+            .collect();
+        let mut region_items = None;
+        let groups: Vec<(&'static str, Vec<Row>)> = groups
+            .into_iter()
+            .map(|(g, rows)| {
+                if g == "Regions" {
+                    let ids: Vec<Row> = rows.iter().map(|r| Row { element: r.element, label: r.label.clone(), kind: r.kind.clone(), color: r.color }).collect();
+                    region_items = Some(crate::panels::outliner::region_items(doc, ids));
+                }
+                (g, rows)
+            })
+            .collect();
+        for (gi, (group, rows)) in groups.into_iter().enumerate() {
             if rows.is_empty() {
                 continue;
             }
@@ -233,6 +250,16 @@ impl Workspace {
                             })),
                     )
                     .child(mono(count.to_string()).text_size(px(11.)).w(px(24.)).text_right())
+                    .when(group == "Regions", |d| {
+                        // Dropping a region on the group takes it out of its folder.
+                        d.drag_over::<crate::panels::outliner::RegionDrag>(|s, _, _, _| s.bg(color(theme::ACCENT_FILL))).on_drop(cx.listener(|this, dr: &crate::panels::outliner::RegionDrag, _, cx| {
+                            for r in &dr.ids {
+                                this.prefs.file_region(r, None, None);
+                            }
+                            this.save_prefs();
+                            cx.notify();
+                        }))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.outline_collapsed.remove(group) {
                             this.outline_collapsed.insert(group.to_string());
@@ -242,6 +269,12 @@ impl Workspace {
             );
             if collapsed {
                 continue;
+            }
+            if group == "Regions" {
+                if let Some(items) = region_items.take() {
+                    panel = panel.children(self.region_tree(items, hidden, !filter.is_empty(), cx));
+                    continue;
+                }
             }
             for (ri, r) in rows.into_iter().enumerate() {
                 let on = selected == Some(r.element);
@@ -327,12 +360,11 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_view(v, cx)))
         });
         let flipped = self.flip.clone();
-        let seq = self.seq;
         let toggle = |id: &'static str, text: &'static str, on: bool, f: fn(&mut Layers), cx: &Context<Self>| {
-            let anim = (flipped.as_deref() == Some(id)).then_some(seq);
+            let anim = flipped.as_ref().filter(|(k, _, when)| k == id && when.elapsed() < crate::panels::kit::FLIP_FRESH).map(|(_, at, _)| *at);
             div().flex().items_center().gap(px(theme::S2)).h(px(28.)).child(crate::panels::kit::switch(id, on, anim).on_click(cx.listener(move |this, _, _, cx| {
                 this.seq += 1;
-                this.flip = Some(id.to_string());
+                this.flip = Some((id.to_string(), this.seq, std::time::Instant::now()));
                 if let Some(v) = this.viewport() {
                     v.update(cx, |v, cx| {
                         let mut l = v.layers;
@@ -389,6 +421,18 @@ impl Workspace {
                 )
                 .child(theme::hairline())
                 .child(div().flex().flex_wrap().p(px(2.)).gap(px(2.)).rounded(px(theme::R)).bg(color(theme::RAISED)).children(cams))
+                .child(theme::hairline())
+                .child(
+                    div()
+                        .id("map-centre")
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::S2))
+                        .child(icon("target", 14.).text_color(color(theme::INK_2)))
+                        .child(div().w(px(84.)).child("Map centre"))
+                        .child(div().flex_1().child(self.center_input.clone()))
+                        .tooltip(|_, cx| cx.new(|_| Tooltip("x, z · turned and mirrored copies of regions go about this point. Empty uses the middle of the world.".into())).into()),
+                )
                 // It slides out from the Layers button, its trigger.
                 .with_animation("layers-in", gpui::Animation::new(std::time::Duration::from_millis(200)).with_easing(motion::ease_out), |d, t| d.left(px(96. - 12. * (1. - t))).opacity(t))
                 .into_any_element(),
@@ -673,7 +717,7 @@ impl Workspace {
                     .child(div().child(role_name(role)))
                     .when_some(team.clone(), |d, t| d.child(theme::swatch(rgb3(rgb, 1.))).child(mono(t).text_size(px(12.)).text_color(color(theme::INK_2)))),
             );
-            if role == Role::Other || role == Role::Protection {
+            if matches!(role, Role::Other | Role::Protection | Role::KitArea) {
                 if let Some(id) = id.clone() {
                     let teams: Vec<String> = index.definitions.iter().filter(|d| d.ns == Namespace::Team && doc.node(d.element).parent.and_then(|p| doc.name(p)) == Some("teams")).map(|d| d.id.clone()).collect();
                     if !teams.is_empty() {
@@ -779,28 +823,90 @@ impl Workspace {
         if !(open || exiting) {
             return None;
         }
+        let empty = options.is_empty();
+        // Listed under the outliner's folders, when there are any.
+        let secs = self.region_sections(options);
+        let titled = secs.iter().any(|s| s.0.is_some());
+        let mut list: Vec<AnyElement> = Vec::new();
+        let mut i = 0usize;
+        for (name, ids) in secs {
+            if titled {
+                let h = name.unwrap_or_else(|| "Not in a folder".into());
+                list.push(div().flex().items_center().gap(px(6.)).px(px(theme::S3)).pt(px(8.)).pb(px(2.)).text_size(px(11.)).text_color(color(theme::INK_3)).child(icon("folder-plain", 12.).text_color(color(theme::INK_3))).child(h).into_any_element());
+            }
+            for o in ids {
+                let pick = pick.clone();
+                let o2 = o.clone();
+                list.push(
+                    div()
+                        .id(SharedString::from(format!("{key}-o-{i}")))
+                        .flex()
+                        .items_center()
+                        .h(px(28.))
+                        .px(px(theme::S3))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(theme::RAISED_2)))
+                        .child(mono(o).text_size(px(12.)))
+                        .on_click(cx.listener(move |this, _, w, cx| pick(this, o2.clone(), w, cx)))
+                        .into_any_element(),
+                );
+                i += 1;
+            }
+        }
         let menu = crate::panels::modules::menu()
             .id(SharedString::from(format!("{key}-menu")))
             .w(px(240.))
             .max_h(px(280.))
             .overflow_y_scroll()
-            .when(options.is_empty(), |d| d.child(div().px(px(theme::S3)).py(px(6.)).child(label("No other regions"))))
-            .children(options.into_iter().enumerate().map(|(i, o)| {
-                let pick = pick.clone();
-                let o2 = o.clone();
-                div()
-                    .id(SharedString::from(format!("{key}-o-{i}")))
-                    .flex()
-                    .items_center()
-                    .h(px(28.))
-                    .px(px(theme::S3))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color(theme::RAISED_2)))
-                    .child(mono(o).text_size(px(12.)))
-                    .on_click(cx.listener(move |this, _, w, cx| pick(this, o2.clone(), w, cx)))
-            }))
+            .when(empty, |d| d.child(div().px(px(theme::S3)).py(px(6.)).child(label("No other regions"))))
+            .children(list)
             .when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
         Some(motion::dropdown(menu, format!("{key}-{}", self.seq), open, 30.))
+    }
+
+    /// What a new rule controls: picked from a menu, each a different `<apply>` attribute.
+    fn rule_menu(&self, region: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = "add-rule";
+        let open = self.module_popup.as_deref() == Some(key);
+        let exiting = !open && self.popup_exit.as_deref() == Some(key);
+        if !(open || exiting) {
+            return None;
+        }
+        const KINDS: &[(&str, &str, &str)] = &[
+            ("enter", "lock", "Who may enter"),
+            ("leave", "lock", "Who may leave"),
+            ("block", "block", "Who may build and break"),
+            ("block-place", "block", "Who may place blocks"),
+            ("block-break", "block", "Who may break blocks"),
+            ("use", "select", "Who may use chests, doors and buttons"),
+            ("kit", "gift", "Give a kit on entering"),
+            ("lend-kit", "gift", "Lend a kit while inside"),
+            ("velocity", "wind", "Push players who enter"),
+        ];
+        let menu = crate::panels::modules::menu().id("add-rule-menu").w(px(260.)).children(KINDS.iter().enumerate().map(|(i, &(attr, ic, text))| {
+            let r = region.to_string();
+            div()
+                .id(("rule-kind", i))
+                .flex()
+                .items_center()
+                .gap(px(theme::S2))
+                .h(px(30.))
+                .px(px(theme::S3))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(theme::RAISED_2)))
+                .child(icon(ic, 14.).text_color(color(theme::INK_2)))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let r = r.clone();
+                    // Filters start blank to be picked; a push starts upwards.
+                    let value = if attr == "velocity" { "0,1,0" } else { "" };
+                    this.edit_doc(cx, |doc| regions::insert_region(doc, &format!("<apply region=\"{r}\" {attr}=\"{value}\"/>")).into_iter().collect());
+                    this.close_popup(cx);
+                    this.confirm("add-rule".into(), cx);
+                }))
+        }));
+        let menu = menu.when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
+        Some(motion::dropdown(menu, format!("{key}-{}", self.seq), open, 32.))
     }
 
     /// Below the inspector: a composite's members, the rules (`<apply>`) that
@@ -970,17 +1076,13 @@ impl Workspace {
                 )
                 .when(n == 0, |d| d.child(label("No filters apply here")))
                 .child(rule_list)
-                .child(div().flex().child(theme::quiet_button("add-rule", "plus", "Rule").on_click(cx.listener(move |this, _, _, cx| {
-                    let r = rid.clone();
-                    this.edit_doc(cx, |doc| regions::insert_region(doc, &format!("<apply region=\"{r}\" enter=\"\"/>")).into_iter().collect());
-                    this.confirm("add-rule".into(), cx);
-                }))))
+                .child(div().relative().flex().child(theme::quiet_button("add-rule", "plus", "Rule").on_click(cx.listener(|this, _, _, cx| this.toggle_popup("add-rule", cx)))).children(self.rule_menu(&rid, cx)))
                 .into_any_element(),
         );
 
         // Combine with another region into a new one.
         let mut combine = div().flex().flex_wrap().gap(px(theme::S1));
-        for (kind, text, tip) in [("union", "Union", "Both regions together"), ("complement", "Subtract", "This region minus another"), ("intersect", "Overlap", "Only where both overlap")] {
+        for (kind, ic, text, tip) in [("union", "union", "Union", "Both regions together"), ("complement", "subtract", "Subtract", "This region minus another"), ("intersect", "intersect", "Overlap", "Only where both overlap")] {
             let key = format!("combine-{kind}");
             let base = id.clone();
             let pick = std::rc::Rc::new(move |this: &mut Workspace, other: String, w: &mut Window, cx: &mut Context<Workspace>| this.create_composite(kind, vec![base.clone(), other], w, cx));
@@ -990,7 +1092,7 @@ impl Workspace {
                 div()
                     .relative()
                     .flex()
-                    .child(theme::button(SharedString::from(key.clone()), text).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into()).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))))
+                    .child(theme::quiet_button(SharedString::from(key.clone()), ic, text).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into()).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))))
                     .children(menu),
             );
         }

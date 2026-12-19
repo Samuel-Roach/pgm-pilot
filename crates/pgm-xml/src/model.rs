@@ -222,6 +222,8 @@ pub enum Role {
     ObserverSpawn,
     Objective,
     Protection,
+    /// Gives a kit (an `<apply kit>` or `lend-kit`) to players inside.
+    KitArea,
     Other,
 }
 
@@ -251,7 +253,7 @@ fn coords<const N: usize>(s: &str) -> Option<[f64; N]> {
     parts.try_into().ok()
 }
 
-fn shape_of(doc: &Document, el: NodeId) -> Option<Shape> {
+pub fn shape_of(doc: &Document, el: NodeId) -> Option<Shape> {
     let a = |n: &str| doc.attr_value(el, n);
     let v3 = |n: &str| a(n).and_then(|v| coords::<3>(&v));
     let v2 = |n: &str| a(n).and_then(|v| coords::<2>(&v));
@@ -286,6 +288,9 @@ const OBJECTIVE_CONTAINERS: &[&str] = &[
 ];
 
 /// Every shape in the document that can be drawn on a map, with its role and team.
+/// `<apply>` attributes that keep players or blocks in or out.
+const PROTECTING: &[&str] = &["enter", "leave", "block", "block-place", "block-break", "block-place-against", "block-physics", "use"];
+
 pub fn shapes(doc: &Document) -> Vec<MapShape> {
     let index = FeatureIndex::build(doc);
     let teams: Vec<String> = index.definitions.iter().filter(|d| d.ns == Namespace::Team).map(|d| d.id.clone()).collect();
@@ -322,27 +327,64 @@ pub fn shapes(doc: &Document) -> Vec<MapShape> {
             for r in index.references_to(Namespace::Region, id) {
                 let user = doc.name(r.element).unwrap_or("");
                 let attr_role = match user {
+                    // An apply that only hands out kits (or launches players) doesn't protect anything.
+                    "apply" if !PROTECTING.iter().any(|a| doc.attr(r.element, a).is_some()) && ["kit", "lend-kit"].iter().any(|a| doc.attr(r.element, a).is_some()) => Role::KitArea,
+                    "apply" if !PROTECTING.iter().any(|a| doc.attr(r.element, a).is_some()) => Role::Other,
                     "apply" => Role::Protection,
                     "spawn" | "default" => Role::Spawn,
                     n if OBJECTIVE_CONTAINERS.contains(&n) => Role::Objective,
                     _ => Role::Other,
                 };
-                if role == Role::Other || (role == Role::Protection && attr_role != Role::Other) {
+                // Spawns and objectives win over rules: a protected spawn is still a spawn.
+                let rank = |r: Role| match r {
+                    Role::Spawn | Role::ObserverSpawn | Role::Objective => 3,
+                    Role::Protection => 2,
+                    Role::KitArea => 1,
+                    Role::Other => 0,
+                };
+                if rank(attr_role) > rank(role) {
                     role = attr_role;
                 }
             }
-            // Names beat `<apply>` use: a protected spawn is still a spawn.
-            if matches!(role, Role::Other | Role::Protection) {
-                let l = id.to_ascii_lowercase();
-                if l.contains("spawn") {
-                    role = Role::Spawn;
-                } else if ["wool", "room", "monument", "core", "flag", "net", "capture", "goal", "box", "hill", "point"].iter().any(|k| l.contains(k)) {
-                    role = Role::Objective;
-                }
-            }
+            // The role comes only from how the map uses the region, never its
+            // name; the name still hints at its team, for colour.
             team = team.or_else(|| team_from_id(id).cloned());
         }
         out.push(MapShape { element: el, id, kind, shape, role, team });
+    }
+    out
+}
+
+/// Which way players face at each spawn: (region shape, spawn element, yaw, pitch).
+/// Yaw and pitch come from the spawn or the `<spawns>` around it (0 when unset);
+/// the shapes are the spawn's own, or those of the region it names.
+pub fn spawn_facings(doc: &Document) -> Vec<(NodeId, NodeId, f64, f64)> {
+    let index = FeatureIndex::build(doc);
+    let shapes_under = |el: NodeId| -> Vec<NodeId> {
+        // Elements come in document order, so an element's descendants follow it within its range.
+        let r = doc.node(el).range.clone();
+        doc.elements().filter(|&e| e == el || (doc.node(e).range.start >= r.start && doc.node(e).range.end <= r.end)).filter(|&e| shape_of(doc, e).is_some()).collect()
+    };
+    let mut out = Vec::new();
+    for sp in doc.elements() {
+        let name = doc.name(sp).unwrap_or("");
+        let in_spawns = doc.ancestors(sp).any(|a| doc.name(a) == Some("spawns"));
+        if !(name == "spawn" || (name == "default" && in_spawns)) {
+            continue;
+        }
+        let angle = |attr: &str| {
+            std::iter::once(sp).chain(doc.ancestors(sp)).find_map(|e| doc.attr_value(e, attr)).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.)
+        };
+        let (yaw, pitch) = (angle("yaw"), angle("pitch"));
+        let mut shapes: Vec<NodeId> = doc.child_elements(sp).flat_map(|c| shapes_under(c)).collect();
+        if let Some(rid) = doc.attr_value(sp, "region") {
+            for id in rid.split(',').map(str::trim) {
+                if let Some(d) = index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == id) {
+                    shapes.extend(shapes_under(d.element));
+                }
+            }
+        }
+        out.extend(shapes.into_iter().map(|s| (s, sp, yaw, pitch)));
     }
     out
 }

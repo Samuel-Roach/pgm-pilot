@@ -89,6 +89,9 @@ impl LegacyBlock {
             // Torches on a wall are their own block in modern versions.
             50 if (1..=4).contains(&d) => "wall_torch".into(),
             76 if (1..=4).contains(&d) => "redstone_wall_torch".into(),
+            // Which kind of head is kept with the block entity; skeleton is the default.
+            144 if d == 1 => "skeleton_skull".into(),
+            144 => "skeleton_wall_skull".into(),
             37 => "dandelion".into(),
             38 => pick(&["poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy"], d),
             175 => pick(&["sunflower", "lilac", "tall_grass", "large_fern", "rose_bush", "peony"], d & 7),
@@ -129,6 +132,30 @@ impl LegacyBlock {
                 "carpet" => "white_carpet".into(),
                 n => n.to_string(),
             },
+        }
+    }
+
+    /// The modern block state that the data value holds, as sorted
+    /// `key=value` pairs: facing, rotation, stair halves and log axes.
+    pub fn modern_props(self) -> String {
+        let d = self.data;
+        // Ladders, wall signs, chests, furnaces and wall heads: 2 north, 3 south, 4 west, 5 east.
+        let facing5 = |d: u8| match d & 7 {
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "north",
+        };
+        match self.id {
+            63 | 176 => format!("rotation={}", d & 15),
+            65 | 68 | 177 | 54 | 146 | 130 | 61 | 62 | 23 | 158 => format!("facing={}", facing5(d)),
+            144 if d != 1 => format!("facing={}", facing5(d)),
+            50 | 76 if (1..=4).contains(&d) => format!("facing={}", ["east", "west", "south", "north"][d as usize - 1]),
+            53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164 | 180 => {
+                format!("facing={},half={}", ["east", "west", "south", "north"][(d & 3) as usize], if d & 4 != 0 { "top" } else { "bottom" })
+            }
+            17 | 162 => format!("axis={}", ["y", "x", "z", "y"][(d >> 2 & 3) as usize]),
+            _ => String::new(),
         }
     }
 
@@ -195,6 +222,47 @@ struct Level {
     z_pos: i32,
     #[serde(rename = "Sections", default)]
     sections: Vec<RawSection>,
+    #[serde(rename = "TileEntities", default)]
+    tile_entities: Vec<LegacyTile>,
+}
+
+/// The parts of a 1.8 block entity that change how its block looks.
+#[derive(Deserialize, Clone, Debug)]
+pub struct LegacyTile {
+    #[serde(default)]
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    /// A banner's colour, as a dye number (0 black … 15 white).
+    #[serde(rename = "Base")]
+    pub base: Option<i32>,
+    /// 0 skeleton, 1 wither skeleton, 2 zombie, 3 player, 4 creeper, 5 dragon.
+    #[serde(rename = "SkullType")]
+    pub skull_type: Option<i8>,
+    /// A head's turn on the floor, 0–15.
+    #[serde(rename = "Rot")]
+    pub rot: Option<i8>,
+}
+
+impl LegacyTile {
+    /// The modern block this entity's block becomes: its name, and the
+    /// state to add, given the block's current modern name.
+    pub fn refine(&self, name: &str) -> Option<(String, Option<String>)> {
+        if name.ends_with("_banner") {
+            let base = self.base?.clamp(0, 15) as usize;
+            let wall = if name.contains("_wall_") { "_wall" } else { "" };
+            return Some((format!("{}{wall}_banner", DYE[15 - base]), None));
+        }
+        if name.ends_with("_skull") || name.ends_with("_head") {
+            let kind = ["skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head", "creeper_head", "dragon_head"].get(self.skull_type.unwrap_or(0).max(0) as usize)?;
+            if name.contains("_wall_") {
+                return Some((kind.replace("_skull", "_wall_skull").replace("_head", "_wall_head"), None));
+            }
+            return Some((kind.to_string(), self.rot.map(|r| format!("rotation={}", r & 15))));
+        }
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -230,6 +298,7 @@ pub struct LegacyChunk {
     pub cz: i32,
     pub data_version: Option<i32>,
     pub sections: Vec<LegacySection>,
+    pub tiles: Vec<LegacyTile>,
 }
 
 fn nibble(arr: &[i8], i: usize) -> u8 {
@@ -264,7 +333,7 @@ impl LegacyChunk {
             }
             sections.push(LegacySection { y: s.y, ids, data });
         }
-        Some(Ok(LegacyChunk { cx: root.level.x_pos, cz: root.level.z_pos, data_version: root.data_version, sections }))
+        Some(Ok(LegacyChunk { cx: root.level.x_pos, cz: root.level.z_pos, data_version: root.data_version, sections, tiles: root.level.tile_entities }))
     }
 
     /// Every block that is not air, with its block-space Y.

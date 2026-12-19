@@ -392,6 +392,9 @@ impl Workspace {
                 let picker = self.render_picker(&format!("{path}@color"), path, "color", schema::Kind::ChatColor, col.as_deref(), schema::CHAT_COLORS.iter().map(|c| c.to_string()).collect(), cx);
                 let g = SharedString::from(format!("team-{id}"));
                 let p = path.clone();
+                // The id is renamed everywhere it's used (spawns, filters, objectives).
+                let pid = path.clone();
+                let id_field = self.module_input(format!("{path}@id"), id, true, "team id", window, cx, move |this, t, cx| this.set_module_attr(&pid, "id", &t, cx));
                 rows = rows.child(motion::stagger(
                     div()
                         .id(SharedString::from(format!("team-row-{id}")))
@@ -401,7 +404,7 @@ impl Workspace {
                         .gap(px(S2))
                         .py(px(6.))
                         .when(i > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE)))
-                        .child(mono(id.clone()).w(px(110.)).text_size(px(12.)).text_color(color(theme::INK_2)).overflow_hidden())
+                        .child(div().id(SharedString::from(format!("team-id-{id}"))).w(px(110.)).flex_none().child(id_field).tooltip(|_, cx| cx.new(|_| Tooltip("Renames the team everywhere the map uses it".into())).into()))
                         .child(div().flex_1().min_w(px(80.)).child(inputs[0].clone()))
                         .child(div().w(px(150.)).child(picker))
                         .child(div().w(px(64.)).child(inputs[2].clone()))

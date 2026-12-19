@@ -10,6 +10,8 @@ mod motion;
 mod mojang;
 mod panels;
 mod recent;
+mod catalog;
+mod map_prefs;
 mod dates;
 mod shell;
 mod templates;
@@ -71,6 +73,16 @@ fn main() {
             KeyBinding::new("right", InputRight, li),
             KeyBinding::new("cmd-a", InputSelectAll, li),
             KeyBinding::new("enter", InputSubmit, li),
+            KeyBinding::new("delete", InputDelete, li),
+            KeyBinding::new("shift-left", InputSelectLeft, li),
+            KeyBinding::new("shift-right", InputSelectRight, li),
+            KeyBinding::new("home", InputHome, li),
+            KeyBinding::new("end", InputEnd, li),
+            KeyBinding::new("cmd-left", InputHome, li),
+            KeyBinding::new("cmd-right", InputEnd, li),
+            KeyBinding::new("cmd-c", InputCopy, li),
+            KeyBinding::new("cmd-x", InputCut, li),
+            KeyBinding::new("cmd-v", InputPaste, li),
             KeyBinding::new("cmd-o", OpenWorld, None),
             KeyBinding::new("cmd-s", SaveMap, None),
             KeyBinding::new("cmd-w", CloseWorld, None),

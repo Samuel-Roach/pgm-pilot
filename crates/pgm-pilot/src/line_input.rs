@@ -11,7 +11,16 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::editor::color;
 
-actions!(line_input, [InputBackspace, InputLeft, InputRight, InputSelectAll, InputSubmit]);
+actions!(
+    line_input,
+    [InputBackspace, InputDelete, InputLeft, InputRight, InputSelectLeft, InputSelectRight, InputHome, InputEnd, InputSelectAll, InputSubmit, InputCopy, InputCut, InputPaste]
+);
+
+/// One line of text: line breaks (from a pasted paragraph, or a message
+/// written over several lines in the XML) become spaces.
+pub fn one_line(text: &str) -> String {
+    if text.contains(['\n', '\r']) { text.replace("\r\n", " ").replace(['\n', '\r'], " ") } else { text.to_string() }
+}
 
 pub struct LineInput {
     pub focus_handle: FocusHandle,
@@ -33,6 +42,8 @@ pub struct LineInput {
     committed: String,
     had_focus: bool,
     blur_sub: Option<gpui::Subscription>,
+    /// Where a mouse selection started, while the button is held.
+    drag_from: Option<usize>,
     /// Monospaced text, for ids and coordinates.
     pub mono: bool,
 }
@@ -53,12 +64,13 @@ impl LineInput {
             committed: String::new(),
             had_focus: false,
             blur_sub: None,
+            drag_from: None,
             mono: false,
         }
     }
 
     pub fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.content = text.to_string();
+        self.content = one_line(text);
         self.committed = self.content.clone();
         self.selected = 0..self.content.len();
         self.marked = None;
@@ -101,6 +113,54 @@ impl LineInput {
         self.selected = at..at;
         cx.notify();
     }
+    fn delete(&mut self, _: &InputDelete, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = self.clamp(self.selected.clone());
+        if self.selected.is_empty() {
+            let e = self.selected.end;
+            let next = self.content[e..].grapheme_indices(true).nth(1).map_or(self.content.len(), |(i, _)| e + i);
+            self.selected = self.selected.start..next;
+        }
+        self.replace_text_in_range(None, "", w, cx);
+    }
+    /// Shift-arrows move the end of the selection the cursor is on.
+    fn select_left(&mut self, _: &InputSelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let r = self.clamp(self.selected.clone());
+        let prev = self.content[..r.start].grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+        self.selected = prev..r.end;
+        cx.notify();
+    }
+    fn select_right(&mut self, _: &InputSelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        let r = self.clamp(self.selected.clone());
+        let next = self.content[r.end..].grapheme_indices(true).nth(1).map_or(self.content.len(), |(i, _)| r.end + i);
+        self.selected = r.start..next;
+        cx.notify();
+    }
+    fn home(&mut self, _: &InputHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = 0..0;
+        cx.notify();
+    }
+    fn end(&mut self, _: &InputEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = self.content.len()..self.content.len();
+        cx.notify();
+    }
+    fn copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
+        let r = self.clamp(self.selected.clone());
+        if !r.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.content[r].to_string()));
+        }
+    }
+    fn cut(&mut self, _: &InputCut, w: &mut Window, cx: &mut Context<Self>) {
+        let r = self.clamp(self.selected.clone());
+        if !r.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.content[r].to_string()));
+            self.replace_text_in_range(None, "", w, cx);
+        }
+    }
+    fn paste(&mut self, _: &InputPaste, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.replace_text_in_range(None, &one_line(&text), w, cx);
+        }
+    }
     fn select_all(&mut self, _: &InputSelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = 0..self.content.len();
         cx.notify();
@@ -117,6 +177,12 @@ impl LineInput {
         }
     }
 
+    /// Selects all the text, to type over it.
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.selected = 0..self.content.len();
+        cx.notify();
+    }
+
     /// Updates the text unless the user is typing in it.
     pub fn sync(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if self.focus_handle.is_focused(window) {
@@ -126,19 +192,66 @@ impl LineInput {
         if self.content != self.committed && self.commit_on_blur && self.had_focus {
             return;
         }
-        self.committed = text.to_string();
+        let text = one_line(text);
+        self.committed = text.clone();
         if self.content != text {
-            self.content = text.to_string();
+            self.content = text;
             self.selected = self.content.len()..self.content.len();
             self.marked = None;
             cx.notify();
         }
     }
+    /// The text position under the pointer.
+    fn index_at(&self, x: Pixels) -> Option<usize> {
+        let (b, l) = (self.last_bounds.as_ref()?, self.last_line.as_ref()?);
+        Some(if self.content.is_empty() { 0 } else { l.closest_index_for_x(x - b.left() + self.scroll_x).min(self.content.len()) })
+    }
+
+    /// Click places the cursor, drag or shift-click selects, double-click
+    /// selects a word and triple-click the whole line.
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the click from reaching whatever is behind the field.
+        cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
-        if let (Some(b), Some(l)) = (&self.last_bounds, &self.last_line) {
-            let i = if self.content.is_empty() { 0 } else { l.closest_index_for_x(e.position.x - b.left() + self.scroll_x) };
-            self.selected = i..i;
+        let Some(i) = self.index_at(e.position.x) else { return };
+        match e.click_count {
+            2 => {
+                let words = self.content.split_word_bound_indices();
+                let (mut a, mut b) = (i, i);
+                for (start, w) in words {
+                    if (start..=start + w.len()).contains(&i) && w.chars().any(|c| c.is_alphanumeric()) {
+                        (a, b) = (start, start + w.len());
+                        break;
+                    }
+                }
+                self.selected = a..b;
+                self.drag_from = None;
+            }
+            n if n >= 3 => {
+                self.selected = 0..self.content.len();
+                self.drag_from = None;
+            }
+            _ if e.modifiers.shift => {
+                let anchor = self.selected.start;
+                self.selected = anchor.min(i)..anchor.max(i);
+                self.drag_from = Some(anchor);
+            }
+            _ => {
+                self.selected = i..i;
+                self.drag_from = Some(i);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, e: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.drag_from else { return };
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.drag_from = None;
+            return;
+        }
+        if let Some(i) = self.index_at(e.position.x) {
+            self.selected = from.min(i)..from.max(i);
             cx.notify();
         }
     }
@@ -196,7 +309,7 @@ impl EntityInputHandler for LineInput {
     }
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.clamp(r.map(|r| self.from16(r.start)..self.from16(r.end)).or(self.marked.clone()).unwrap_or(self.selected.clone()));
-        let text = text.replace('\n', "");
+        let text = one_line(text);
         self.content.replace_range(range.clone(), &text);
         let c = range.start + text.len();
         self.selected = c..c;
@@ -248,7 +361,17 @@ impl Render for LineInput {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drag_from = None))
             .h(px(crate::theme::CONTROL_H))
             .px(px(10.))
             .py(px(6.))
@@ -375,5 +498,13 @@ mod tests {
         let r = clamp_range(&s, 0..3);
         s.replace_range(r, "iron");
         assert_eq!(s, "iron");
+    }
+
+    #[test]
+    fn line_breaks_become_spaces() {
+        // A message written over two lines in the XML crashed the field.
+        assert_eq!(super::one_line("Capture\nthe flag"), "Capture the flag");
+        assert_eq!(super::one_line("a\r\nb"), "a b");
+        assert_eq!(super::one_line("\"quoted\""), "\"quoted\"");
     }
 }

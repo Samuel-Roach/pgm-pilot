@@ -90,6 +90,7 @@ fn role_color(role: Role) -> [u8; 3] {
         Role::ObserverSpawn => [230, 230, 230],
         Role::Objective => [242, 198, 109],
         Role::Protection => [195, 166, 255],
+        Role::KitArea => [120, 200, 160],
         Role::Other => [170, 176, 186],
     }
 }
@@ -586,7 +587,7 @@ impl Element for MapElement {
                     _ if selected => 0.35,
                     Role::Objective => 0.28,
                     Role::Spawn | Role::ObserverSpawn => 0.22,
-                    Role::Protection | Role::Other => 0.08,
+                    Role::Protection | Role::KitArea | Role::Other => 0.08,
                 };
                 let radius = if is_point || s.shape.is_round() { rect.size.width / 2. } else { px(2.) };
                 let border: Hsla = if selected { color(theme::INK) } else { rgb3(col, 0.9) };

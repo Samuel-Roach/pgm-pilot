@@ -193,16 +193,44 @@ pub struct Workspace {
     /// Where the selection ring was before, so it can move to the new slot.
     pub kit_ring_from: Option<String>,
     pub kit_flight: Option<crate::panels::kit::Flight>,
-    pub kit_scrub: Option<crate::panels::kit::Scrub>,
-    /// A scrubbed amount springing back from past its bounds: key and overshoot.
-    pub kit_settle: Option<(String, f32)>,
-    /// The switch the user just flipped, so only it animates.
-    pub flip: Option<String>,
+    /// The switch the user just flipped, and the animation count when they did,
+    /// so only it animates, once (redrawing later doesn't replay it).
+    pub flip: Option<(String, u64, std::time::Instant)>,
     /// Something that just succeeded and pulses once.
     pub pulse: Option<String>,
     /// Outliner groups folded away, and groups hidden from the 3D view.
     pub outline_collapsed: std::collections::HashSet<String>,
     pub outline_hidden: std::collections::HashSet<String>,
+    /// Composite regions opened in the outliner to show their members.
+    pub outline_open: std::collections::HashSet<String>,
+    /// Folders, hidden regions and the map centre, kept beside the world.
+    /// Export the whole world folder, not just what PGM loads.
+    pub export_everything: bool,
+    /// Which picture becomes map.png.
+    pub map_png: crate::panels::export::MapPng,
+    /// The rendered map.png, for the kept chunks it was drawn from.
+    pub map_render: Option<(usize, image::RgbaImage, std::sync::Arc<gpui::RenderImage>)>,
+    pub prefs: crate::map_prefs::MapPrefs,
+    /// The view settings as last saved, to save again only when they change.
+    view_saved: crate::map_prefs::ViewPrefs,
+    /// The outliner's right-click menu: the region's id and where it opened.
+    pub region_context: Option<(String, gpui::Point<gpui::Pixels>)>,
+    /// A folder's right-click menu: its index and where it opened.
+    pub folder_context: Option<(usize, gpui::Point<gpui::Pixels>)>,
+    /// A region dropped on another, asking how to combine them: (dropped, target).
+    pub combine_drop: Option<(Vec<String>, String)>,
+    /// Regions picked with Ctrl/Cmd or Shift in the outliner, in order; empty for a single selection.
+    pub region_multi: Vec<String>,
+    /// Where a Shift-click range starts: the region clicked last.
+    pub region_anchor: Option<String>,
+    /// While a region is dragged in the outliner: the row under it, and where on that row.
+    pub region_drop_hint: Option<(String, crate::panels::outliner::DropZone)>,
+    /// The folder being renamed, and its name field.
+    pub folder_rename: Option<usize>,
+    pub folder_input: Entity<LineInput>,
+    /// Ends a folder rename when its field loses focus.
+    _folder_blur: Option<Subscription>,
+    pub center_input: Entity<LineInput>,
     /// Whether the map.xml dock under the 3D view is folded down to its tabs.
     pub dock_collapsed: bool,
     /// The map.xml panel's width, and a resize in progress (pointer x, width at the start).
@@ -327,8 +355,6 @@ impl Workspace {
             kit_sel: None,
             kit_ring_from: None,
             kit_flight: None,
-            kit_scrub: None,
-            kit_settle: None,
             flip: None,
             pulse: None,
             xml_open: false,
@@ -342,6 +368,21 @@ impl Workspace {
             dock_collapsed: false,
             outline_collapsed: Default::default(),
             outline_hidden: Default::default(),
+            outline_open: Default::default(),
+            export_everything: false,
+            map_png: Default::default(),
+            map_render: None,
+            prefs: Default::default(),
+            view_saved: Default::default(),
+            region_context: None,
+            folder_context: None,
+            combine_drop: None,
+            region_multi: Vec::new(),
+            region_anchor: None,
+            region_drop_hint: None,
+            folder_rename: None,
+            folder_input: input("Folder name", false, cx, |this, text, _, cx| this.rename_folder(text, cx)),
+            center_input: input("x, z", true, cx, |this, text, _, cx| this.set_center_text(text, cx)),
             seq: 0,
             tab_from: None,
             message: None,
@@ -350,7 +391,14 @@ impl Workspace {
             start_fresh: false,
             _subs: Vec::new(),
             _editor_sub: None,
+            _folder_blur: None,
         };
+        // Clicking away from a folder's name field keeps what was typed and ends the rename.
+        let handle = this.folder_input.read(cx).focus_handle.clone();
+        this._folder_blur = Some(cx.on_blur(&handle, window, |this, _, cx| {
+            let text = this.folder_input.read(cx).content.clone();
+            this.rename_folder(text, cx);
+        }));
         if let Some(path) = start {
             this.open_world(path, false, window, cx);
         }
@@ -457,12 +505,16 @@ impl Workspace {
         let parent = world.parent().map(Path::to_path_buf).unwrap_or_default();
         let dest = parent.join(format!("{}-export", world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         self.export_dest.update(cx, |i, cx| i.set_content(&dest.display().to_string(), cx));
+        self.prefs = crate::map_prefs::MapPrefs::load(&world);
+        let centre = self.prefs.center.map(|c| format!("{}, {}", regions::format_num(c[0]), regions::format_num(c[1]))).unwrap_or_default();
+        self.center_input.update(cx, |i, cx| i.set_content(&centre, cx));
         self.screen = Screen::Open(Box::new(Project { world, level, top, map, viewport, editor: None, xml_path, world_bytes: bytes }));
         self.selection = None;
         self.attr_inputs.clear();
         self.team_inputs.clear();
         self.mode = Mode::Regions;
         self.view = View::Render;
+        self.restore_view(cx);
         if let Some(text) = xml {
             self.attach_editor(text, false, window, cx);
         }
@@ -494,6 +546,12 @@ impl Workspace {
             self.kit_sel = Some((kit.to_string(), slot.to_string()));
         }
         self.xml_open = std::env::var("PGM_PILOT_XML").is_ok();
+        // Dev hook: open a region's right-click menu at a point (`id@x,y`).
+        if let Some((id, at)) = std::env::var("PGM_PILOT_CONTEXT").ok().and_then(|v| v.split_once('@').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            if let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                self.region_context = Some((id, gpui::point(px(x), px(y))));
+            }
+        }
         if let Ok(id) = std::env::var("PGM_PILOT_SELECT") {
             let el = self.editor().and_then(|e| {
                 let doc = e.read(cx).doc();
@@ -722,11 +780,24 @@ impl Workspace {
             }
             shapes.into_iter().filter(|s| !hidden.contains(&s.element) || keep.contains(&s.element)).collect()
         };
+        // Regions hidden one by one, with whatever they hold inline.
+        let shapes: Vec<_> = if self.prefs.hidden.is_empty() && !self.prefs.folders.iter().any(|f| f.hidden) {
+            shapes
+        } else {
+            shapes.into_iter().filter(|s| !std::iter::once(s.element).chain(doc.ancestors(s.element)).any(|e| doc.attr_value(e, "id").is_some_and(|id| self.prefs.is_hidden(id.as_ref())))).collect()
+        };
+        let facings: Vec<crate::viewport::Facing> = model::spawn_facings(doc).into_iter().map(|(shape, spawn, yaw, pitch)| crate::viewport::Facing { shape, spawn, yaw, pitch }).collect();
         map.update(cx, |m, cx| {
             m.set_overlay(shapes.clone(), colors.clone(), cx);
             m.selected = selected;
         });
-        viewport.update(cx, |v, cx| v.set_overlay(shapes, colors, selected, cx));
+        let center = self.prefs.center;
+        viewport.update(cx, |v, cx| {
+            v.set_overlay(shapes, colors, selected, cx);
+            v.set_facings(facings, cx);
+            let at = center.unwrap_or_else(|| v.world_center());
+            v.set_center_mark(Some(at), cx);
+        });
         for (tag, inp) in &self.meta_inputs {
             let v = match *tag {
                 "name" => meta.name.clone(),
@@ -797,6 +868,7 @@ impl Workspace {
     }
 
     fn select_element_from_view(&mut self, el: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.region_multi.clear();
         let Some(editor) = self.editor() else { return };
         let start = {
             let ed = editor.read(cx);
@@ -855,7 +927,24 @@ impl Workspace {
                 });
             }
             ViewportEvent::Delete(el) => self.delete_element(*el, cx),
-            ViewportEvent::LayersChanged => self.sync_map_labels(cx),
+            ViewportEvent::LayersChanged => {
+                self.sync_map_labels(cx);
+                self.save_view(cx);
+            }
+            ViewportEvent::CameraMoved => self.save_view(cx),
+            ViewportEvent::Face { spawn, yaw, pitch, first } => {
+                let Some(editor) = self.editor() else { return };
+                let (el, yaw, pitch, first) = (*spawn, *yaw, *pitch, *first);
+                editor.update(cx, |ed, cx| {
+                    let doc = ed.doc();
+                    let mut edits: Vec<_> = set_attr(doc, el, "yaw", &regions::format_num(yaw)).into_iter().collect();
+                    if let Some(p) = pitch {
+                        edits.extend(set_attr(doc, el, "pitch", &regions::format_num(p)));
+                    }
+                    ed.apply_edits_grouped(&edits, first, cx);
+                });
+                self.doc_changed(window, cx);
+            }
         }
     }
 
@@ -914,6 +1003,167 @@ impl Workspace {
         self.close_popup(cx);
         self.selection = Some(Selection { start: 0, kind: kind.into(), id: Some(id) });
         self.doc_changed(window, cx);
+    }
+
+    pub fn save_prefs(&self) {
+        if let Some(w) = self.world() {
+            self.prefs.save(w);
+        }
+    }
+
+    /// The point copies turn about: the one set for this map, else the middle of the loaded world.
+    pub fn map_center(&self, cx: &App) -> ([f64; 2], bool) {
+        if let Some(c) = self.prefs.center {
+            return (c, true);
+        }
+        let c = self.viewport().map(|v| v.read(cx).world_center()).unwrap_or([0., 0.]);
+        (c, false)
+    }
+
+    pub fn set_map_center(&mut self, c: Option<[f64; 2]>, cx: &mut Context<Self>) {
+        self.prefs.center = c;
+        self.save_prefs();
+        let text = c.map(|c| format!("{}, {}", regions::format_num(c[0]), regions::format_num(c[1]))).unwrap_or_default();
+        self.center_input.update(cx, |i, cx| i.set_content(&text, cx));
+        if let Some(v) = self.viewport() {
+            let (at, _) = self.map_center(cx);
+            v.update(cx, |v, cx| v.set_center_mark(Some(at), cx));
+        }
+        cx.notify();
+    }
+
+    fn set_center_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let parts: Vec<f64> = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
+        match parts.as_slice() {
+            [] => self.set_map_center(None, cx),
+            [x, z] => self.set_map_center(Some([*x, *z]), cx),
+            _ => {
+                self.message = Some(("The map centre is two numbers: x, z".into(), true));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Uses the middle of a region's footprint as the map centre.
+    pub fn center_on_region(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let c = model::shapes(editor.read(cx).doc()).into_iter().filter(|s| s.id.as_deref() == Some(id)).map(|s| s.shape.footprint()).fold(None, |acc: Option<(f64, f64, f64, f64)>, f| Some(acc.map_or(f, |a| (a.0.min(f.0), a.1.min(f.1), a.2.max(f.2), a.3.max(f.3)))));
+        match c {
+            Some((x0, z0, x1, z1)) if [x0, z0, x1, z1].iter().all(|v| v.is_finite()) => self.set_map_center(Some([(x0 + x1) / 2., (z0 + z1) / 2.]), cx),
+            _ => {
+                self.message = Some((format!("`{id}` has no bounded footprint to take a centre from"), true));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Copies a region, turned or mirrored about the map centre, and selects the copy.
+    pub fn duplicate_region(&mut self, id: &str, turn: regions::Turn, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let (center, _) = self.map_center(cx);
+        let made = {
+            let doc = editor.read(cx).doc();
+            let index = FeatureIndex::build(doc);
+            index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == id).map(|d| d.element).and_then(|el| {
+                let mut taken: Vec<String> = Vec::new();
+                let mut extra = Vec::new();
+                let turned = turn != regions::Turn::InPlace;
+                let xml = regions::duplicate_xml(doc, el, turn, center, &mut |old| {
+                    let n = regions::copy_id(doc, old, turned, &taken);
+                    taken.push(n.clone());
+                    n
+                }, &mut extra)?;
+                let kind = doc.name(el).unwrap_or_default().to_string();
+                Some((xml, extra, kind, taken))
+            })
+        };
+        let Some((xml, extra, kind, taken)) = made else {
+            self.message = Some((format!("`{id}` can't be turned: only shapes and unions, subtractions and overlaps of them can"), true));
+            cx.notify();
+            return;
+        };
+        // The copy of the region itself is named first; copied members after it.
+        let new_id = taken.first().cloned();
+        editor.update(cx, |ed, cx| {
+            let mut edits = Vec::new();
+            // Each insert goes at the end of <regions>; apply them one at a time so offsets stay right.
+            for piece in extra.iter().chain(std::iter::once(&xml)) {
+                if let Some(e) = regions::insert_region(ed.doc(), piece) {
+                    ed.apply_edits_grouped(&[e], edits.is_empty(), cx);
+                    edits.push(());
+                }
+            }
+        });
+        if let Some(n) = &new_id {
+            if let Some(f) = self.prefs.folder_of(id) {
+                let next = self.prefs.folders[f].regions.iter().skip_while(|r| r.as_str() != id).nth(1).cloned();
+                self.prefs.file_region(n, Some(f), next.as_deref());
+                self.save_prefs();
+            }
+            self.selection = Some(Selection { start: 0, kind, id: Some(n.clone()) });
+        }
+        self.region_context = None;
+        self.doc_changed(window, cx);
+        let start = {
+            let ed = editor.read(cx);
+            self.resolve_selection(ed.doc()).map(|el| ed.doc().node(el).range.start)
+        };
+        if let Some(start) = start {
+            editor.update(cx, |ed, cx| ed.reveal_range(start..start, cx));
+        }
+    }
+
+    pub fn toggle_region_hidden(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prefs.hidden.remove(id) {
+            self.prefs.hidden.insert(id.to_string());
+        }
+        self.save_prefs();
+        self.doc_changed(window, cx);
+    }
+
+    pub fn new_folder(&mut self, with: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.prefs.new_folder_name();
+        self.prefs.folders.push(crate::map_prefs::Folder { name: name.clone(), regions: vec![], hidden: false });
+        let i = self.prefs.folders.len() - 1;
+        for id in &with {
+            self.prefs.file_region(id, Some(i), None);
+        }
+        self.save_prefs();
+        self.start_folder_rename(i, window, cx);
+    }
+
+    /// Turns a folder's name into a focused field, its text selected to type over.
+    pub fn start_folder_rename(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.prefs.folders.get(i).map(|f| f.name.clone()) else { return };
+        self.folder_rename = Some(i);
+        self.folder_input.update(cx, |inp, cx| {
+            inp.set_content(&name, cx);
+            inp.select_all_text(cx);
+        });
+        let handle = self.folder_input.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn rename_folder(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(f) = self.folder_rename.take().and_then(|i| self.prefs.folders.get_mut(i)) {
+            let t = text.trim();
+            if !t.is_empty() {
+                f.name = t.to_string();
+            }
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Removes a folder; its regions stay, unfiled.
+    pub fn remove_folder(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.prefs.folders.len() {
+            self.prefs.folders.remove(i);
+            self.folder_rename = None;
+            self.save_prefs();
+        }
+        cx.notify();
     }
 
     pub fn delete_element(&mut self, el: NodeId, cx: &mut Context<Self>) {
@@ -1016,6 +1266,10 @@ impl Workspace {
                     }
                 }
                 self.rename_target = Some((ns, new.clone()));
+                if ns == Namespace::Region {
+                    self.prefs.rename(&old, &new);
+                    self.save_prefs();
+                }
                 (format!("Renamed {} `{old}` to `{new}` in {}", ns.label(), plural(n, "place", "places")), false)
             }
             Err(RenameError::AlreadyExists) => (format!("A {} called `{new}` already exists", ns.label()), true),
@@ -1104,6 +1358,59 @@ impl Workspace {
         window.focus(&focus.unwrap_or_else(|| self.focus.clone()), cx);
         self.doc_changed(window, cx);
         cx.notify();
+    }
+
+    /// Opens the map as it was last viewed: collapsed groups, view mode,
+    /// layers, Y slice and camera.
+    fn restore_view(&mut self, cx: &mut Context<Self>) {
+        let v = self.prefs.view.clone();
+        self.outline_collapsed = v.collapsed.iter().cloned().collect();
+        if let Some(view) = v.mode.as_deref().and_then(|m| View::ALL.into_iter().find(|x| x.label() == m)) {
+            self.set_view(view, cx);
+        }
+        if let Some(vp) = self.viewport() {
+            vp.update(cx, |vp, cx| {
+                if let Some([regions, labels, labels_selected, spawns, grid]) = v.layers {
+                    vp.set_layers(crate::viewport::Layers { regions, labels, labels_selected, spawns, grid }, cx);
+                }
+                if let Some(y) = v.slice_max {
+                    vp.slice_max = y.clamp(vp.y_range.0, vp.y_range.1);
+                }
+                vp.restore_camera = v.camera;
+            });
+        }
+        self.sync_map_labels(cx);
+        self.view_saved = v;
+    }
+
+    /// The view settings now, as they'd be saved.
+    fn view_now(&self, cx: &Context<Self>) -> crate::map_prefs::ViewPrefs {
+        let mut collapsed: Vec<String> = self.outline_collapsed.iter().cloned().collect();
+        collapsed.sort();
+        let vp = self.viewport().map(|v| v.read(cx));
+        crate::map_prefs::ViewPrefs {
+            collapsed,
+            mode: Some(self.view.label().to_string()),
+            layers: vp.map(|v| {
+                let l = v.layers;
+                [l.regions, l.labels, l.labels_selected, l.spawns, l.grid]
+            }),
+            slice_max: vp.map(|v| v.slice_max),
+            camera: vp.and_then(|v| v.placed_camera()).or(self.view_saved.camera),
+        }
+    }
+
+    /// Saves the view settings if they've changed.
+    pub fn save_view(&mut self, cx: &Context<Self>) {
+        if !matches!(self.screen, Screen::Open(_)) {
+            return;
+        }
+        let now = self.view_now(cx);
+        if now != self.view_saved {
+            self.prefs.view = now.clone();
+            self.view_saved = now;
+            self.save_prefs();
+        }
     }
 
     pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -1399,6 +1706,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Collapsing a group or switching the view mode redraws here: keep them saved.
+        self.save_view(cx);
         let root = div()
             .size_full()
             .relative()
@@ -1437,11 +1746,7 @@ impl Render for Workspace {
             .child(div().flex_1().min_h(px(0.)).flex().child(crate::motion::enter(div().flex_1().min_w(px(0.)).flex().child(body), SharedString::from(format!("page-{:?}", self.mode)), 6.)))
             .children(self.render_toast(cx))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
-            // Scrubbing a kit amount follows the pointer anywhere in the window.
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
-                if this.kit_scrub.is_some() {
-                    this.scrub_to(f32::from(e.position.x), cx);
-                }
                 // Resizing map.xml: its left edge follows the pointer.
                 if let Some((start_x, start_w)) = this.xml_drag {
                     let width = f32::from(w.viewport_size().width);
@@ -1450,8 +1755,9 @@ impl Render for Workspace {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.xml_drag = None;
-                this.end_scrub(cx)
+                if this.xml_drag.take().is_some() {
+                    cx.notify();
+                }
             }))
     }
 }

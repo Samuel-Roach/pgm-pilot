@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
 use pgm_xml::edit::{append_child, remove_attr, set_attr};
 use pgm_xml::pgm::Namespace;
 use pgm_xml::schema;
@@ -24,8 +24,6 @@ const SPLIT: f32 = 14.;
 const GRID_W: f32 = STEP + SPLIT + 9. * STEP - GAP;
 const GRID_H: f32 = 3. * STEP + SPLIT + SLOT;
 const ARMOR: [&str; 4] = ["helmet", "chestplate", "leggings", "boots"];
-/// Pixels of drag per unit when scrubbing an amount.
-const SCRUB_PX: f32 = 6.;
 const MAX_STACK: i64 = 64;
 
 /// An item moving between slots after a drop, drawn along an arc.
@@ -36,14 +34,6 @@ pub struct Flight {
     pub material: String,
     pub dye: Option<[u8; 3]>,
     pub seq: u64,
-}
-
-/// An amount being scrubbed by dragging sideways.
-pub struct Scrub {
-    pub path: String,
-    pub start_x: f32,
-    pub start: i64,
-    pub dx: f32,
 }
 
 #[derive(Clone)]
@@ -260,7 +250,7 @@ pub fn tint(material: &str) -> [u8; 3] {
 }
 
 /// An item's picture: its Minecraft texture when an install is found, else an outline icon.
-fn glyph(material: &str, slot: f32, dye: Option<[u8; 3]>) -> AnyElement {
+pub(crate) fn glyph(material: &str, slot: f32, dye: Option<[u8; 3]>) -> AnyElement {
     // Whole multiples of 16 px keep the pixel art crisp.
     let size = ((slot * 0.73 / 16.).floor() * 16.).max(16.);
     match crate::textures::icon(material, dye) {
@@ -296,17 +286,6 @@ fn join_enchantments(list: &[(String, i64)]) -> String {
     list.iter().map(|(n, l)| if *l == 1 { n.clone() } else { format!("{n}:{l}") }).collect::<Vec<_>>().join(";")
 }
 
-/// Materials offered while typing, in PGM's spelling.
-const MATERIALS: &[&str] = &[
-    "wood sword", "stone sword", "iron sword", "gold sword", "diamond sword", "bow", "arrow", "wood axe", "stone axe", "iron axe", "diamond axe",
-    "wood pickaxe", "stone pickaxe", "iron pickaxe", "diamond pickaxe", "gold pickaxe", "wood spade", "stone spade", "iron spade", "diamond spade", "shears",
-    "leather helmet", "leather chestplate", "leather leggings", "leather boots", "chainmail helmet", "chainmail chestplate", "chainmail leggings",
-    "chainmail boots", "iron helmet", "iron chestplate", "iron leggings", "iron boots", "gold helmet", "gold chestplate", "gold leggings", "gold boots",
-    "diamond helmet", "diamond chestplate", "diamond leggings", "diamond boots", "golden apple", "apple", "bread", "cooked beef", "cooked chicken",
-    "baked potato", "mushroom soup", "potion", "milk bucket", "water bucket", "lava bucket", "ender pearl", "snow ball", "egg", "flint and steel",
-    "fishing rod", "tnt", "wood", "log", "stained glass", "glass", "wool", "stained clay", "sandstone", "stone", "cobblestone", "dirt", "ladder", "web",
-    "obsidian", "iron block", "gold block", "diamond block", "emerald", "exp bottle", "compass", "shield", "crossbow", "trident",
-];
 
 /// Whether `material` can take its team's colour.
 fn dyeable(material: &str) -> bool {
@@ -457,14 +436,21 @@ impl Workspace {
         // On narrow windows the inventory scrolls sideways rather than squashing.
         let grid = div().id(SharedString::from(format!("grid-scroll-{}", kit.path))).max_w_full().overflow_x_scroll().pb(px(theme::S1)).child(grid);
         col = col.child(div().flex().flex_wrap().items_start().gap(px(theme::S6)).child(grid).child(div().flex_1().min_w(px(260.)).max_w(px(380.)).child(detail)));
-        // Effects and the rest, as ordinary rows.
-        if !rest.is_empty() {
-            let mut others = div().flex().flex_col();
-            for (n, &i) in rest.iter().enumerate() {
-                others = others.child(self.render_row(&kit.children[i], 1, false, ids, window, cx)).when(n + 1 < rest.len(), |d| d.child(theme::hairline()));
-            }
-            col = col.child(others);
+        // Effects and the rest, as ordinary rows (open, so effects can be edited at once).
+        let mut others = div().flex().flex_col().gap(px(theme::S1)).child(theme::h2("Effects & more"));
+        if rest.is_empty() {
+            others = others.child(theme::label("No potion effects, health or speed changes"));
         }
+        for (n, &i) in rest.iter().enumerate() {
+            others = others.child(self.render_row(&kit.children[i], 1, true, ids, window, cx)).when(n + 1 < rest.len(), |d| d.child(theme::hairline()));
+        }
+        // Items go in the inventory above; everything else is added here.
+        const NOT_ITEMS: &[&str] = &["effect", "clear", "health", "saturation", "foodlevel", "walk-speed", "fly"];
+        let have: Vec<&str> = kit.children.iter().map(|c| c.name.as_str()).collect();
+        let addable: &'static [&'static str] = kit.addable;
+        let names: Vec<&'static str> = addable.iter().copied().filter(|n| NOT_ITEMS.contains(n) && (*n == "effect" || !have.contains(n))).collect();
+        others = others.child(self.add_buttons_for(&kit.path, "kit", &names, cx));
+        col = col.child(others);
         col.into_any_element()
     }
 
@@ -529,46 +515,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn start_scrub(&mut self, path: &str, start: i64, e: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.kit_scrub = Some(Scrub { path: path.to_string(), start_x: f32::from(e.position.x), start, dx: 0. });
-        self.kit_settle = None;
-        cx.notify();
-    }
-
-    pub fn scrub_to(&mut self, x: f32, cx: &mut Context<Self>) {
-        if let Some(s) = &mut self.kit_scrub {
-            s.dx = x - s.start_x;
-            cx.notify();
-        }
-    }
-
-    /// The value a scrub shows, and how far past its bounds it's being pulled.
-    fn scrub_value(s: &Scrub) -> (i64, f32) {
-        let raw = s.start as f32 + s.dx / SCRUB_PX;
-        let v = (raw.round() as i64).clamp(1, MAX_STACK);
-        let over = if raw > MAX_STACK as f32 {
-            (raw - MAX_STACK as f32) * SCRUB_PX
-        } else if raw < 1. {
-            (raw - 1.) * SCRUB_PX
-        } else {
-            0.
-        };
-        (v, motion::rubber_band(over, 24.))
-    }
-
-    pub fn end_scrub(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.kit_scrub.take() else { return };
-        let (v, over) = Self::scrub_value(&s);
-        if over.abs() > 0.5 {
-            self.seq += 1;
-            self.kit_settle = Some((s.path.clone(), over));
-        }
-        if v != s.start {
-            self.set_amount(&s.path, v, cx);
-        }
-        cx.notify();
-    }
-
     fn set_amount(&mut self, path: &str, v: i64, cx: &mut Context<Self>) {
         let p = path.to_string();
         self.edit_doc(cx, |doc| {
@@ -580,32 +526,60 @@ impl Workspace {
 
     fn flip(&mut self, path: &str, attr: &str, on: bool, cx: &mut Context<Self>) {
         self.seq += 1;
-        self.flip = Some(format!("{path}@{attr}"));
-        self.set_module_attr(path, attr, if on { "true" } else { "" }, cx);
+        self.flip = Some((format!("{path}@{attr}"), self.seq, std::time::Instant::now()));
+        // Leave the attribute out when that already gives what was picked
+        // (a parent's setting, else PGM's default); otherwise write it.
+        let fallback = self.inherited_attr(path, attr, cx).map(|v| v.trim() == "true").unwrap_or_else(|| crate::panels::modules::bool_default(attr));
+        let value = if on == fallback { "" } else if on { "true" } else { "false" };
+        self.set_module_attr(path, attr, value, cx);
     }
 
     /// A switch for a true/false attribute, wired to the document.
     pub fn attr_switch(&self, path: &str, attr: &str, on: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let key = format!("{path}@{attr}");
-        let flipped = (self.flip.as_deref() == Some(key.as_str())).then_some(self.seq);
+        let flipped = self.flip.as_ref().filter(|(k, _, when)| *k == key && when.elapsed() < FLIP_FRESH).map(|(_, at, _)| *at);
         let (p, a) = (path.to_string(), attr.to_string());
         switch(&key, on, flipped).on_click(cx.listener(move |this, _, _, cx| this.flip(&p, &a, !on, cx)))
     }
 
     /// A material input with suggestions that open below it while it has focus.
-    fn material_field(&mut self, key: String, value: &str, window: &mut Window, cx: &mut Context<Self>, on_pick: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + Clone + 'static) -> AnyElement {
+    pub(crate) fn material_field(&mut self, key: String, value: &str, window: &mut Window, cx: &mut Context<Self>, on_pick: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + Clone + 'static) -> AnyElement {
         let pick = on_pick.clone();
         let inp = self.module_input(key.clone(), value, false, "Type a material", window, cx, move |this, t, cx| pick(this, t, cx));
         let (typed, focused) = {
             let i = inp.read(cx);
             (i.content.trim().to_ascii_lowercase(), i.focus_handle.is_focused(window))
         };
-        let mut col = div().relative().flex().flex_col().child(inp);
-        if focused && typed != value.trim().to_ascii_lowercase() {
-            let found: Vec<&str> = MATERIALS.iter().copied().filter(|m| typed.is_empty() || m.contains(typed.as_str())).take(7).collect();
+        // The item's icon beside its name, so it reads as an item, not text.
+        let shown = value.trim();
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .size(px(theme::CONTROL_H))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(R))
+                    .bg(color(theme::RAISED))
+                    .child(if shown.is_empty() { icon("search", 13.).text_color(color(theme::INK_3)).into_any_element() } else { glyph(shown, 30., None) }),
+            )
+            .child(div().flex_1().min_w(px(0.)).child(inp));
+        let mut col = div().relative().flex().flex_col().child(row);
+        if focused {
+            // Every block and item, 1.8 names first; newer ones are marked.
+            // Until something new is typed, the whole list, the current one ticked.
+            let query = if typed == shown.to_ascii_lowercase() { "" } else { typed.as_str() };
+            let found = crate::catalog::search_materials(query, if query.is_empty() { 400 } else { 60 });
             if !found.is_empty() {
                 let menu = div()
+                    .id(SharedString::from(format!("{key}-sugs")))
                     .w(px(280.))
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
                     .py(px(theme::S1))
                     .rounded(px(R))
                     .bg(color(theme::RAISED))
@@ -614,8 +588,11 @@ impl Workspace {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .children(found.into_iter().enumerate().map(|(i, m)| {
+                    .children(found.into_iter().enumerate().map(|(i, mat)| {
                         let pick = on_pick.clone();
+                        let m = mat.name.as_str();
+                        let k = key.clone();
+                        let current = mat.name.eq_ignore_ascii_case(shown) || mat.name.replace('_', " ").eq_ignore_ascii_case(&shown.replace('_', " "));
                         div()
                             .id(SharedString::from(format!("{key}-sug-{i}")))
                             .flex()
@@ -625,11 +602,84 @@ impl Workspace {
                             .h(px(28.))
                             .cursor_pointer()
                             .hover(|s| s.bg(color(theme::RAISED_2)))
+                            .when(current, |d| d.bg(color(theme::ACCENT_FILL)))
                             .child(glyph(m, 32., None))
-                            .child(m)
+                            .child(div().flex_1().child(mat.label.clone().unwrap_or_else(|| m.to_string())))
+                            .when(current, |d| d.child(icon("check", 13.).text_color(color(theme::ACCENT))))
+                            .when(mat.label.is_some(), |d| d.child(div().pr(px(theme::S2)).font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK_3)).child(m)))
+                            .when(mat.newer, |d| d.child(div().pr(px(theme::S2)).text_size(px(11.)).text_color(color(theme::INK_3)).child("1.9+")))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                // The field shows the pick, so losing focus doesn't save the half-typed text over it.
+                                if let Some(i) = this.module_inputs.get(&k).cloned() {
+                                    i.update(cx, |i, cx| i.set_content(m, cx));
+                                }
+                                pick(this, m.to_string(), cx);
+                                w.blur(cx);
+                            }))
+                    }));
+                col = col.child(motion::dropdown(menu, format!("{key}-menu"), true, theme::CONTROL_H + 4.));
+            }
+        }
+        col.into_any_element()
+    }
+
+    /// A search box that suggests every enchantment not already on the item.
+    fn enchantment_field(&mut self, path: &str, have: &[(String, i64)], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("{path}@ench-new");
+        let add = |this: &mut Workspace, p: &str, l: &[(String, i64)], typed: &str, cx: &mut Context<Workspace>| {
+            let mut l = l.to_vec();
+            for (n, lv) in enchantments(typed) {
+                let n = n.trim().to_ascii_lowercase().replace(' ', "_");
+                if !n.is_empty() && !l.iter().any(|(h, _)| *h == n) {
+                    l.push((n, lv));
+                }
+            }
+            this.set_module_attr(p, "enchantment", &join_enchantments(&l), cx);
+            if let Some(i) = this.module_inputs.get(&format!("{p}@ench-new")) {
+                i.update(cx, |i, cx| i.set_content("", cx));
+            }
+        };
+        let (p, l) = (path.to_string(), have.to_vec());
+        let inp = self.module_input(key.clone(), "", false, "Add an enchantment", window, cx, move |this, t, cx| add(this, &p, &l, &t, cx));
+        // Adding waits for Enter or a pick: a half-typed name shouldn't be added on blur.
+        inp.update(cx, |i, _| i.commit_on_blur = false);
+        let (typed, focused) = {
+            let i = inp.read(cx);
+            (i.content.trim().to_ascii_lowercase().replace(' ', "_"), i.focus_handle.is_focused(window))
+        };
+        let mut col = div().relative().flex().flex_col().child(inp);
+        if focused {
+            let found: Vec<(&'static str, i64)> = crate::catalog::ENCHANTMENTS.iter().copied().filter(|(n, _)| !have.iter().any(|(h, _)| h == n) && (typed.is_empty() || n.contains(typed.as_str()))).collect();
+            if !found.is_empty() {
+                let menu = div()
+                    .id(SharedString::from(format!("{key}-sugs")))
+                    .w(px(260.))
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .py(px(theme::S1))
+                    .rounded(px(R))
+                    .bg(color(theme::RAISED))
+                    .border_1()
+                    .border_color(color(theme::HAIRLINE_STRONG))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .children(found.into_iter().enumerate().map(|(i, (n, max))| {
+                        let (p, l) = (path.to_string(), have.to_vec());
+                        div()
+                            .id(SharedString::from(format!("{key}-sug-{i}")))
+                            .flex()
+                            .items_center()
+                            .px(px(theme::S3))
+                            .h(px(28.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(theme::RAISED_2)))
+                            .child(div().flex_1().child(n.replace('_', " ")))
+                            .child(div().font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK_3)).child(if max > 1 { format!("to {}", roman(max)) } else { String::new() }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                pick(this, m.to_string(), cx)
+                                add(this, &p, &l, n, cx);
                             }))
                     }));
                 col = col.child(motion::dropdown(menu, format!("{key}-menu"), true, theme::CONTROL_H + 4.));
@@ -686,39 +736,32 @@ impl Workspace {
         rows = rows.child(theme::field_row("Material", mfield));
 
         if it.name == "item" {
-            let scrub = self.kit_scrub.as_ref().filter(|s| s.path == path);
-            let (amount, over) = scrub.map(Self::scrub_value).unwrap_or((it.amount, 0.));
-            let num = div().relative().w(px(36.)).text_center().font_family(theme::MONO).child(amount.to_string());
-            let num: AnyElement = match self.kit_settle.as_ref().filter(|(k, _)| *k == path && scrub.is_none()) {
-                // Released past a bound: spring back into place.
-                Some((_, from)) => {
-                    let from = *from;
-                    num.with_animation(SharedString::from(format!("settle-{}", self.seq)), Animation::new(Duration::from_millis(motion::ENTER_MS)).with_easing(motion::ease_out), move |d, t| d.left(px(from * (1. - t)))).into_any_element()
-                }
-                // While held, the number follows the pointer directly.
-                None => num.left(px(over)).into_any_element(),
-            };
+            // Type the number, or step it with − and +.
             let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
             let start = it.amount;
+            let amount_input = self.module_input(format!("{path}@amount"), &start.to_string(), true, "1", window, cx, move |this, t, cx| {
+                match t.trim().parse::<i64>() {
+                    Ok(n) if n >= 1 => {
+                        if n > MAX_STACK {
+                            this.message = Some((format!("A stack holds at most {MAX_STACK}"), false));
+                        }
+                        this.set_amount(&p3, n.min(MAX_STACK), cx);
+                    }
+                    // Not a number: put the old one back.
+                    _ => {
+                        if let Some(i) = this.module_inputs.get(&format!("{p3}@amount")).cloned() {
+                            i.update(cx, |i, cx| i.set_content(&start.to_string(), cx));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
             let stepper = div()
                 .flex()
                 .items_center()
                 .gap(px(theme::S1))
                 .child(theme::icon_button(SharedString::from(format!("dec-{path}")), "minus").on_click(cx.listener(move |this, _, _, cx| this.set_amount(&p1, (start - 1).max(1), cx))))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("scrub-{path}")))
-                        .h(px(theme::CONTROL_H))
-                        .flex()
-                        .items_center()
-                        .px(px(theme::S1))
-                        .rounded(px(R))
-                        .bg(color(theme::RAISED))
-                        .cursor_ew_resize()
-                        .child(num)
-                        .tooltip(|_, cx| cx.new(|_| Tooltip("Drag sideways to change".into())).into())
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| this.start_scrub(&p3, start, e, cx))),
-                )
+                .child(div().w(px(56.)).child(amount_input))
                 .child(theme::icon_button(SharedString::from(format!("inc-{path}")), "plus").on_click(cx.listener(move |this, _, _, cx| this.set_amount(&p2, (start + 1).min(MAX_STACK), cx))));
             rows = rows.child(theme::field_row("Amount", stepper));
         }
@@ -727,36 +770,45 @@ impl Workspace {
             rows = rows.child(theme::field_row("Team colour", self.attr_switch(&path, "team-color", it.on("team-color"), cx)));
         }
 
-        // Enchantments as a list: name, level, remove.
+        // Enchantments as a list: name, level (− and +), remove; adding one searches every enchantment.
         let list = enchantments(it.attr("enchantment").unwrap_or(""));
         let mut ench = div().flex().flex_col().gap(px(2.));
         for (i, (name, level)) in list.iter().enumerate() {
-            let (p, l, n) = (path.clone(), list.clone(), i);
+            let max = crate::catalog::ENCHANTMENTS.iter().find(|(n, _)| *n == name.as_str()).map(|(_, m)| *m).unwrap_or(10);
+            let set_level = |l: &Vec<(String, i64)>, to: i64| {
+                let mut l = l.clone();
+                l[i].1 = to;
+                l
+            };
+            let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
+            let (down, up, rm) = (set_level(&list, (level - 1).max(1)), set_level(&list, level + 1), {
+                let mut l = list.clone();
+                l.remove(i);
+                l
+            });
+            let (lvl, lv) = (*level, *level);
             ench = ench.child(
                 div()
+                    .id(SharedString::from(format!("ench-{path}-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(28.))
-                    .child(div().flex_1().child(name.replace('_', " ")))
-                    .child(div().w(px(32.)).text_color(color(theme::INK_2)).child(if *level > 1 { roman(*level) } else { String::new() }))
-                    .child(theme::danger_icon_button(SharedString::from(format!("rm-ench-{path}-{i}")), "close").on_click(cx.listener(move |this, _, _, cx| {
-                        let mut l = l.clone();
-                        l.remove(n);
-                        this.set_module_attr(&p, "enchantment", &join_enchantments(&l), cx);
-                    }))),
+                    .gap(px(theme::S1))
+                    .h(px(30.))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.replace('_', " ")))
+                    .child(theme::icon_button(SharedString::from(format!("ench-dn-{path}-{i}")), "minus").when(lvl <= 1, |d| d.opacity(0.4)).on_click(cx.listener(move |this, _, _, cx| {
+                        if lvl > 1 {
+                            this.set_module_attr(&p1, "enchantment", &join_enchantments(&down), cx);
+                        }
+                    })))
+                    .child(div().w(px(32.)).text_center().font_family(theme::MONO).text_color(color(if lv > max { theme::WARN } else { theme::INK })).child(roman(lv)))
+                    .child(theme::icon_button(SharedString::from(format!("ench-up-{path}-{i}")), "plus").on_click(cx.listener(move |this, _, _, cx| this.set_module_attr(&p2, "enchantment", &join_enchantments(&up), cx))))
+                    .child(theme::danger_icon_button(SharedString::from(format!("rm-ench-{path}-{i}")), "close").tooltip(|_, cx| cx.new(|_| Tooltip("Remove enchantment".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_module_attr(&p3, "enchantment", &join_enchantments(&rm), cx);
+                    })))
+                    .when(lv > max, |d| d.tooltip(move |_, cx| cx.new(|_| Tooltip(format!("Above the usual top level, {}", roman(max)).into())).into())),
             );
         }
-        let (p, l) = (path.clone(), list.clone());
-        let add = self.module_input(format!("{path}@ench-new"), "", false, "Add enchantment, e.g. sharpness:2", window, cx, move |this, t, cx| {
-            let mut l = l.clone();
-            l.extend(enchantments(&t));
-            this.set_module_attr(&p, "enchantment", &join_enchantments(&l), cx);
-            if let Some(i) = this.module_inputs.get(&format!("{p}@ench-new")) {
-                i.update(cx, |i, cx| i.set_content("", cx));
-            }
-        });
-        // Adding waits for Enter: a half-typed name shouldn't be added on blur.
-        add.update(cx, |i, _| i.commit_on_blur = false);
+        let add = self.enchantment_field(&path, &list, window, cx);
         rows = rows.child(div().flex().items_start().gap(px(theme::S3)).pt(px(theme::S2)).child(div().w(px(120.)).flex_none().pt(px(6.)).text_color(color(theme::INK_2)).child("Enchantments")).child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(theme::S1)).child(ench).child(add)));
 
         // Anything else set on it, as ordinary fields.
@@ -911,3 +963,7 @@ mod tests {
         assert_eq!(join_enchantments(&e), "sharpness:2;knockback");
     }
 }
+
+/// How long after a flip a switch still animates: drawn again later (a
+/// section reopened), it just shows its state.
+pub const FLIP_FRESH: std::time::Duration = std::time::Duration::from_millis(400);

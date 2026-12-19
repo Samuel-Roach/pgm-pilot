@@ -27,6 +27,8 @@ pub enum Kind {
     DyeColor,
     /// A block or item name, such as `iron sword`.
     Material,
+    /// A `;`-separated list of materials, such as `obsidian;gold block`.
+    Materials,
     Choice(&'static [&'static str]),
 }
 
@@ -91,7 +93,14 @@ const fn f(name: &'static str, kind: Kind, about: &'static str) -> Field {
 }
 
 use Kind::*;
-use Namespace::{Filter as F, Kit as K, Region as R, Team as T};
+use Namespace::{Filter as F, Kit as K, Objective as O, Region as R, Team as T};
+
+/// Potion effects by their Minecraft names.
+pub const EFFECTS: &[&str] = &[
+    "speed", "slowness", "haste", "mining_fatigue", "strength", "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration",
+    "resistance", "fire_resistance", "water_breathing", "invisibility", "blindness", "night_vision", "hunger", "weakness", "poison", "wither",
+    "health_boost", "absorption", "saturation", "glowing", "levitation", "luck", "unluck", "slow_falling", "conduit_power", "dolphins_grace", "darkness",
+];
 
 pub const CHAT_COLORS: &[&str] = &[
     "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue",
@@ -195,6 +204,16 @@ static MODULES: &[ModuleSpec] = &[
         template: "<cores>\n</cores>",
     },
     ModuleSpec {
+        tag: "modes",
+        label: "Modes",
+        group: Group::Objectives,
+        about: "Monument modes: after a time, cores and monuments turn into another block, usually a softer one, to end long matches.",
+        fields: &[],
+        text: None,
+        children: &["mode"],
+        template: "<modes>\n</modes>",
+    },
+    ModuleSpec {
         tag: "flags",
         label: "Flags",
         group: Group::Objectives,
@@ -276,7 +295,7 @@ static MODULES: &[ModuleSpec] = &[
         about: "Named conditions (team, material, objective state…) used by regions, kits and objectives.",
         fields: &[],
         text: None,
-        children: &["team", "all", "any", "not", "material", "void", "carrying"],
+        children: FILTERS,
         template: "<filters>\n</filters>",
     },
     ModuleSpec {
@@ -461,6 +480,38 @@ static MODULES: &[ModuleSpec] = &[
     },
 ];
 
+/// Where a filter can sit: in `<filters>` or inside another filter.
+const FP: &str = "filters|all|any|one|not|allow|deny|same-team|attacker|victim|player|countdown|after|pulse|players|blocks|offset";
+const ID: &[Field] = &[f("id", Text, "Filter id")];
+const OBJ: &[Field] = &[f("id", Text, "Filter id"), f("team", Ref(T), "Always test this team, wherever it's checked")];
+const FLAG: &[Field] = &[f("id", Text, "Filter id"), f("post", Text, "Only if last returned to this post")];
+const TIMED: &[Field] = &[f("id", Text, "Filter id"), f("duration", Duration, "How long"), f("filter", Ref(F), "When it starts"), f("message", Text, "Shown meanwhile; {0} is the time left")];
+const HELD: &[Field] = &[
+    f("id", Text, "Filter id"),
+    f("amount", Text, "How many in the stack, or a range"),
+    f("ignore-durability", Bool, "Match whatever its durability"),
+    f("ignore-metadata", Bool, "Match whatever its data"),
+    f("ignore-name", Bool, "Match whatever its name"),
+    f("ignore-enchantments", Bool, "Match whatever its enchantments"),
+];
+
+/// Every filter, grouped as the add menu shows them.
+pub const FILTER_GROUPS: &[(&str, &[&str])] = &[
+    ("Combine", &["all", "any", "one", "not", "allow", "deny", "filter", "always", "never"]),
+    ("Players", &["team", "participating", "observing", "alive", "dead", "crouching", "walking", "sprinting", "grounded", "flying", "can-fly", "gliding", "riptiding", "class", "kill-streak", "lives", "effect", "carrying", "holding", "wearing"]),
+    ("Objectives", &["captured", "completed", "touched", "objective", "flag-carried", "flag-dropped", "flag-returned", "flag-captured", "carrying-flag", "score", "rank"]),
+    ("Match & time", &["match-started", "match-running", "match-finished", "match-phase", "time", "countdown", "after", "pulse", "players", "variable", "random"]),
+    ("World & blocks", &["void", "material", "blocks", "offset", "structural-load"]),
+    ("Events", &["cause", "relation", "same-team", "attacker", "victim", "player", "entity", "mob", "spawn"]),
+];
+
+/// Every filter element, in menu order.
+pub const FILTERS: &[&str] = &[
+    "all", "any", "one", "not", "allow", "deny", "filter", "always", "never", "team", "participating", "observing", "alive", "dead", "crouching", "walking", "sprinting", "grounded", "flying", "can-fly", "gliding", "riptiding", "class", "kill-streak",
+    "lives", "effect", "carrying", "holding", "wearing", "captured", "completed", "touched", "objective", "flag-carried", "flag-dropped", "flag-returned", "flag-captured", "carrying-flag", "score", "rank", "match-started", "match-running", "match-finished",
+    "match-phase", "time", "countdown", "after", "pulse", "players", "variable", "random", "void", "material", "blocks", "offset", "structural-load", "cause", "relation", "same-team", "attacker", "victim", "player", "entity", "mob", "spawn",
+];
+
 static ELEMENTS: &[ElementSpec] = &[
     // --- Spawns ---
     ElementSpec {
@@ -486,7 +537,16 @@ static ELEMENTS: &[ElementSpec] = &[
         name: "default",
         parent: Some("spawns"),
         label: "Observer spawn",
-        fields: &[f("region", Ref(R), "Where observers appear"), f("kit", Ref(K), "Kit for observers"), f("yaw", Number, "Facing")],
+        fields: &[
+            f("region", Ref(R), "Where observers appear"),
+            f("kit", Ref(K), "Kit for observers"),
+            f("yaw", Number, "Facing: 0 south, 90 west, 180 north, -90 east"),
+            f("pitch", Number, "Looking up (negative) or down (positive)"),
+            f("spread", Bool, "Spread observers out over the region"),
+            f("sequential", Bool, "Use the regions in order instead of at random"),
+            f("exclusive", Bool, "One player per spawn point"),
+            f("filter", Ref(F), "Only players matching this spawn here"),
+        ],
         text: None,
         children: &[],
         template: "<default region=\"\" yaw=\"0\"/>",
@@ -536,7 +596,7 @@ static ELEMENTS: &[ElementSpec] = &[
         parent: Some("kit"),
         label: "Potion effect",
         fields: &[f("duration", Duration, "How long; oo for forever"), f("amplifier", Number, "Level: 1 is level I")],
-        text: Some(Text),
+        text: Some(Choice(EFFECTS)),
         children: &[],
         template: "<effect duration=\"oo\" amplifier=\"1\">speed</effect>",
     },
@@ -561,12 +621,13 @@ static ELEMENTS: &[ElementSpec] = &[
         fields: &[
             f("name", Text, "Shown in /class"),
             f("description", Text, "One line about the class"),
+            f("icon", Material, "Its icon in the class menu"),
             f("default", Bool, "Picked when a player hasn't chosen"),
             f("sticky", Bool, "Can't be changed mid-match"),
         ],
         text: None,
         children: &["kit"],
-        template: "<class name=\"New class\">\n</class>",
+        template: "<class name=\"New class\" icon=\"iron sword\">\n</class>",
     },
     // --- Objectives ---
     ElementSpec {
@@ -594,10 +655,11 @@ static ELEMENTS: &[ElementSpec] = &[
             f("id", Text, "Optional id"),
             f("name", Text, "Shown on the scoreboard"),
             f("owner", Ref(T), "The team defending it"),
-            f("materials", Text, "Blocks that count, e.g. obsidian;gold block"),
+            f("materials", Materials, "Blocks that count"),
             f("region", Ref(R), "Where those blocks are"),
             f("completion", Text, "Share to break, e.g. 100% or 50%"),
-            f("mode-changes", Bool, "Blocks change material over time"),
+            f("mode-changes", Bool, "Goes through every mode in Modes"),
+            f("modes", Refs(Namespace::Mode), "Only these modes change it"),
             f("show-progress", Bool, "Show percentage broken"),
             f("repairable", Bool, "Defenders can place blocks back"),
             f("sparks", Bool, "Firework sparks on break"),
@@ -607,6 +669,23 @@ static ELEMENTS: &[ElementSpec] = &[
         text: None,
         children: &[],
         template: "<destroyable name=\"Monument\" owner=\"{team}\" materials=\"obsidian\" region=\"\"/>",
+    },
+    ElementSpec {
+        name: "mode",
+        parent: Some("modes"),
+        label: "Mode",
+        fields: &[
+            f("id", Text, "For cores and monuments to pick it"),
+            f("after", Duration, "From the start, or from when the filter allows"),
+            f("material", Material, "What the cores and monuments turn into"),
+            f("name", Text, "Shown when it changes, e.g. `eGold Mode"),
+            f("show-before", Duration, "Shows in the boss bar this long before (0 hides it)"),
+            f("filter", Ref(F), "Starts counting once this allows"),
+            f("action", Text, "An action id to run when it starts"),
+        ],
+        text: None,
+        children: &[],
+        template: "<mode id=\"{id}\" after=\"10m\" material=\"gold block\" name=\"Gold Mode\"/>",
     },
     ElementSpec {
         name: "core",
@@ -619,7 +698,8 @@ static ELEMENTS: &[ElementSpec] = &[
             f("material", Material, "The core's casing block"),
             f("region", Ref(R), "The core's area"),
             f("leak", Number, "Blocks the lava must fall to leak"),
-            f("mode-changes", Bool, "Casing changes material over time"),
+            f("mode-changes", Bool, "Goes through every mode in Modes"),
+            f("modes", Refs(Namespace::Mode), "Only these modes change it"),
             OBJECTIVE_COMMON[0],
             OBJECTIVE_COMMON[1],
         ],
@@ -703,12 +783,111 @@ static ELEMENTS: &[ElementSpec] = &[
     ElementSpec { name: "alert", parent: Some("broadcasts"), label: "Alert", fields: BROADCAST, text: Some(Text), children: &[], template: "<alert after=\"1m\">Message</alert>" },
     // --- Filters ---
     ElementSpec { name: "team", parent: Some("filters|all|any|not|one"), label: "Team filter", fields: &[f("id", Text, "Filter id")], text: Some(Ref(T)), children: &[], template: "<team id=\"{id}\">{team}</team>" },
-    ElementSpec { name: "all", parent: None, label: "All of", fields: &[f("id", Text, "Filter id")], text: None, children: &["team", "not", "material", "void"], template: "<all id=\"{id}\">\n</all>" },
-    ElementSpec { name: "any", parent: None, label: "Any of", fields: &[f("id", Text, "Filter id")], text: None, children: &["team", "not", "material", "void"], template: "<any id=\"{id}\">\n</any>" },
-    ElementSpec { name: "not", parent: None, label: "Not", fields: &[f("id", Text, "Filter id")], text: None, children: &["team", "material", "void"], template: "<not id=\"{id}\">\n</not>" },
-    ElementSpec { name: "material", parent: None, label: "Material filter", fields: &[f("id", Text, "Filter id")], text: Some(Material), children: &[], template: "<material id=\"{id}\">stone</material>" },
-    ElementSpec { name: "void", parent: None, label: "Above the void", fields: &[f("id", Text, "Filter id")], text: None, children: &[], template: "<void id=\"{id}\"/>" },
-    ElementSpec { name: "carrying", parent: None, label: "Carrying an item", fields: &[f("id", Text, "Filter id")], text: None, children: &[], template: "<carrying id=\"{id}\" material=\"stone\"/>" },
+    // Every filter PGM documents (pgm.dev, Filters), by group. Each is written for filter parents only,
+    // so `<effect>` in a kit or `<score>` as a module keep their own forms.
+    ElementSpec { name: "all", parent: Some(FP), label: "All of", fields: ID, text: None, children: FILTERS, template: "<all id=\"{id}\">\n</all>" },
+    ElementSpec { name: "any", parent: Some(FP), label: "Any of", fields: ID, text: None, children: FILTERS, template: "<any id=\"{id}\">\n</any>" },
+    ElementSpec { name: "one", parent: Some(FP), label: "Only one of", fields: ID, text: None, children: FILTERS, template: "<one id=\"{id}\">\n</one>" },
+    ElementSpec { name: "not", parent: Some(FP), label: "Not", fields: ID, text: None, children: FILTERS, template: "<not id=\"{id}\">\n</not>" },
+    ElementSpec { name: "allow", parent: Some(FP), label: "Allow only", fields: ID, text: None, children: FILTERS, template: "<allow id=\"{id}\">\n</allow>" },
+    ElementSpec { name: "deny", parent: Some(FP), label: "Deny", fields: ID, text: None, children: FILTERS, template: "<deny id=\"{id}\">\n</deny>" },
+    ElementSpec { name: "same-team", parent: Some(FP), label: "Same team", fields: ID, text: None, children: FILTERS, template: "<same-team id=\"{id}\">\n</same-team>" },
+    ElementSpec { name: "attacker", parent: Some(FP), label: "Attacker", fields: ID, text: None, children: FILTERS, template: "<attacker id=\"{id}\">\n</attacker>" },
+    ElementSpec { name: "victim", parent: Some(FP), label: "Victim", fields: ID, text: None, children: FILTERS, template: "<victim id=\"{id}\">\n</victim>" },
+    ElementSpec { name: "player", parent: Some(FP), label: "The player", fields: ID, text: None, children: FILTERS, template: "<player id=\"{id}\">\n</player>" },
+    ElementSpec { name: "filter", parent: Some(FP), label: "Another filter", fields: &[f("id", Ref(F), "The filter to use")], text: None, children: &[], template: "<filter id=\"\"/>" },
+    ElementSpec { name: "always", parent: Some(FP), label: "Always", fields: ID, text: None, children: &[], template: "<always/>" },
+    ElementSpec { name: "never", parent: Some(FP), label: "Never", fields: ID, text: None, children: &[], template: "<never/>" },
+    // Players
+    ElementSpec { name: "team", parent: Some(FP), label: "On a team", fields: ID, text: Some(Ref(T)), children: &[], template: "<team id=\"{id}\">{team}</team>" },
+    ElementSpec { name: "participating", parent: Some(FP), label: "Participating", fields: ID, text: None, children: &[], template: "<participating id=\"{id}\"/>" },
+    ElementSpec { name: "observing", parent: Some(FP), label: "Observing", fields: ID, text: None, children: &[], template: "<observing id=\"{id}\"/>" },
+    ElementSpec { name: "alive", parent: Some(FP), label: "Alive", fields: ID, text: None, children: &[], template: "<alive id=\"{id}\"/>" },
+    ElementSpec { name: "dead", parent: Some(FP), label: "Dead", fields: ID, text: None, children: &[], template: "<dead id=\"{id}\"/>" },
+    ElementSpec { name: "crouching", parent: Some(FP), label: "Crouching", fields: ID, text: None, children: &[], template: "<crouching id=\"{id}\"/>" },
+    ElementSpec { name: "walking", parent: Some(FP), label: "Walking", fields: ID, text: None, children: &[], template: "<walking id=\"{id}\"/>" },
+    ElementSpec { name: "sprinting", parent: Some(FP), label: "Sprinting", fields: ID, text: None, children: &[], template: "<sprinting id=\"{id}\"/>" },
+    ElementSpec { name: "grounded", parent: Some(FP), label: "On the ground", fields: ID, text: None, children: &[], template: "<grounded id=\"{id}\"/>" },
+    ElementSpec { name: "flying", parent: Some(FP), label: "Flying", fields: ID, text: None, children: &[], template: "<flying id=\"{id}\"/>" },
+    ElementSpec { name: "can-fly", parent: Some(FP), label: "Can fly", fields: ID, text: None, children: &[], template: "<can-fly id=\"{id}\"/>" },
+    ElementSpec { name: "gliding", parent: Some(FP), label: "Gliding (1.9+)", fields: ID, text: None, children: &[], template: "<gliding id=\"{id}\"/>" },
+    ElementSpec { name: "riptiding", parent: Some(FP), label: "Riptiding (1.13+)", fields: ID, text: None, children: &[], template: "<riptiding id=\"{id}\"/>" },
+    ElementSpec { name: "class", parent: Some(FP), label: "Class", fields: ID, text: Some(Text), children: &[], template: "<class id=\"{id}\">class</class>" },
+    ElementSpec {
+        name: "kill-streak",
+        parent: Some(FP),
+        label: "Kill streak",
+        fields: &[f("id", Text, "Filter id"), f("min", Number, "At least this many kills"), f("max", Number, "At most this many kills"), f("count", Number, "Exactly this many (not with min or max)"), f("repeat", Bool, "Match every count kills"), f("persistent", Bool, "Keep counting through deaths")],
+        text: None,
+        children: &[],
+        template: "<kill-streak id=\"{id}\" min=\"3\"/>",
+    },
+    ElementSpec { name: "lives", parent: Some(FP), label: "Lives (Blitz)", fields: &[f("id", Text, "Filter id"), f("min", Number, "At least this many lives"), f("max", Number, "At most this many"), f("count", Number, "Exactly this many (not with min or max)")], text: None, children: &[], template: "<lives id=\"{id}\" min=\"1\"/>" },
+    ElementSpec { name: "effect", parent: Some(FP), label: "Has an effect", fields: &[f("id", Text, "Filter id"), f("amplifier", Number, "Effect level"), f("min-duration", Duration, "Lasting at least"), f("max-duration", Duration, "Lasting at most")], text: Some(Choice(EFFECTS)), children: &[], template: "<effect id=\"{id}\">speed</effect>" },
+    ElementSpec { name: "carrying", parent: Some(FP), label: "Carrying an item", fields: HELD, text: None, children: &["item"], template: "<carrying id=\"{id}\">\n    <item material=\"stone\"/>\n</carrying>" },
+    ElementSpec { name: "holding", parent: Some(FP), label: "Holding an item", fields: HELD, text: None, children: &["item"], template: "<holding id=\"{id}\">\n    <item material=\"stone\"/>\n</holding>" },
+    ElementSpec { name: "wearing", parent: Some(FP), label: "Wearing an item", fields: HELD, text: None, children: &["item"], template: "<wearing id=\"{id}\">\n    <item material=\"iron helmet\"/>\n</wearing>" },
+    ElementSpec {
+        name: "item",
+        parent: Some("carrying|holding|wearing"),
+        label: "Item",
+        fields: &[f("material", Material, "What it is"), f("amount", Number, "How many"), f("damage", Number, "Its data or durability"), f("name", Text, "Its display name")],
+        text: None,
+        children: &[],
+        template: "<item material=\"stone\"/>",
+    },
+    // Objectives
+    ElementSpec { name: "captured", parent: Some(FP), label: "Owns an objective", fields: OBJ, text: Some(Ref(O)), children: &[], template: "<captured id=\"{id}\">objective-id</captured>" },
+    ElementSpec { name: "completed", parent: Some(FP), label: "Objective completed", fields: ID, text: Some(Ref(O)), children: &[], template: "<completed id=\"{id}\">objective-id</completed>" },
+    ElementSpec { name: "touched", parent: Some(FP), label: "Touched an objective", fields: OBJ, text: Some(Ref(O)), children: &[], template: "<touched id=\"{id}\">objective-id</touched>" },
+    ElementSpec { name: "objective", parent: Some(FP), label: "Objective (old form)", fields: &[f("id", Text, "Filter id"), f("team", Ref(T), "Completed by this team"), f("any", Bool, "Completed by any team")], text: Some(Ref(O)), children: &[], template: "<objective id=\"{id}\">objective-id</objective>" },
+    ElementSpec { name: "flag-carried", parent: Some(FP), label: "Flag carried", fields: FLAG, text: Some(Ref(O)), children: &[], template: "<flag-carried id=\"{id}\">flag-id</flag-carried>" },
+    ElementSpec { name: "flag-dropped", parent: Some(FP), label: "Flag dropped", fields: FLAG, text: Some(Ref(O)), children: &[], template: "<flag-dropped id=\"{id}\">flag-id</flag-dropped>" },
+    ElementSpec { name: "flag-returned", parent: Some(FP), label: "Flag at its post", fields: FLAG, text: Some(Ref(O)), children: &[], template: "<flag-returned id=\"{id}\">flag-id</flag-returned>" },
+    ElementSpec { name: "flag-captured", parent: Some(FP), label: "Flag captured", fields: FLAG, text: Some(Ref(O)), children: &[], template: "<flag-captured id=\"{id}\">flag-id</flag-captured>" },
+    ElementSpec { name: "carrying-flag", parent: Some(FP), label: "Carrying a flag", fields: ID, text: Some(Ref(O)), children: &[], template: "<carrying-flag id=\"{id}\">flag-id</carrying-flag>" },
+    ElementSpec { name: "score", parent: Some(FP), label: "Score", fields: &[f("id", Text, "Filter id"), f("team", Ref(T), "This team's score, wherever it's checked")], text: Some(Text), children: &[], template: "<score id=\"{id}\">[5,oo)</score>" },
+    ElementSpec { name: "rank", parent: Some(FP), label: "Rank", fields: &[f("id", Text, "Filter id"), f("team", Ref(T), "This team's rank")], text: Some(Text), children: &[], template: "<rank id=\"{id}\">1</rank>" },
+    // Match and time
+    ElementSpec { name: "match-started", parent: Some(FP), label: "Match started", fields: ID, text: None, children: &[], template: "<match-started id=\"{id}\"/>" },
+    ElementSpec { name: "match-running", parent: Some(FP), label: "Match running", fields: ID, text: None, children: &[], template: "<match-running id=\"{id}\"/>" },
+    ElementSpec { name: "match-finished", parent: Some(FP), label: "Match finished", fields: ID, text: None, children: &[], template: "<match-finished id=\"{id}\"/>" },
+    ElementSpec { name: "match-phase", parent: Some(FP), label: "Match phase", fields: ID, text: Some(Choice(&["idle", "starting", "running", "finished", "started"])), children: &[], template: "<match-phase id=\"{id}\">running</match-phase>" },
+    ElementSpec { name: "time", parent: Some(FP), label: "Time since start", fields: ID, text: Some(Duration), children: &[], template: "<time id=\"{id}\">5m</time>" },
+    ElementSpec { name: "countdown", parent: Some(FP), label: "Countdown", fields: TIMED, text: None, children: FILTERS, template: "<countdown id=\"{id}\" duration=\"30s\">\n</countdown>" },
+    ElementSpec { name: "after", parent: Some(FP), label: "After a delay", fields: TIMED, text: None, children: FILTERS, template: "<after id=\"{id}\" duration=\"15s\">\n</after>" },
+    ElementSpec { name: "pulse", parent: Some(FP), label: "Pulse", fields: &[f("id", Text, "Filter id"), f("period", Duration, "Length of one cycle"), f("duration", Duration, "How long it's on in each cycle"), f("filter", Ref(F), "While this allows, it keeps pulsing")], text: None, children: FILTERS, template: "<pulse id=\"{id}\" period=\"60s\" duration=\"15s\">\n</pulse>" },
+    ElementSpec {
+        name: "players",
+        parent: Some(FP),
+        label: "Player count",
+        fields: &[f("id", Text, "Filter id"), f("min", Number, "At least (default 1)"), f("max", Number, "At most (default no limit)"), f("participants", Bool, "Count players playing"), f("observers", Bool, "Count observers"), f("filter", Ref(F), "Count only players this allows")],
+        text: None,
+        children: FILTERS,
+        template: "<players id=\"{id}\" min=\"4\"/>",
+    },
+    ElementSpec { name: "variable", parent: Some(FP), label: "Variable", fields: &[f("id", Text, "Filter id"), f("var", Text, "The variable"), f("team", Ref(T), "This team's value")], text: Some(Text), children: &[], template: "<variable id=\"{id}\" var=\"\">1</variable>" },
+    ElementSpec { name: "random", parent: Some(FP), label: "Random chance", fields: ID, text: Some(Text), children: &[], template: "<random id=\"{id}\">0.5</random>" },
+    // World and blocks
+    ElementSpec { name: "void", parent: Some(FP), label: "Above the void", fields: ID, text: None, children: &[], template: "<void id=\"{id}\"/>" },
+    ElementSpec { name: "material", parent: Some(FP), label: "Block or item", fields: ID, text: Some(Material), children: &[], template: "<material id=\"{id}\">stone</material>" },
+    ElementSpec { name: "blocks", parent: Some(FP), label: "Original blocks", fields: &[f("id", Text, "Filter id"), f("region", Ref(R), "Where to check")], text: None, children: FILTERS, template: "<blocks id=\"{id}\" region=\"\">\n</blocks>" },
+    ElementSpec { name: "offset", parent: Some(FP), label: "Block at an offset", fields: &[f("id", Text, "Filter id"), f("vector", Text, "x,y,z; ~ is relative to the player, ^ to where they face")], text: None, children: FILTERS, template: "<offset id=\"{id}\" vector=\"~0,~-1,~0\">\n    <material>stone</material>\n</offset>" },
+    ElementSpec { name: "structural-load", parent: Some(FP), label: "Structural load", fields: ID, text: Some(Number), children: &[], template: "<structural-load id=\"{id}\">3</structural-load>" },
+    // Events
+    ElementSpec {
+        name: "cause",
+        parent: Some(FP),
+        label: "Event cause",
+        fields: ID,
+        text: Some(Choice(&["world", "living", "mob", "player", "punch", "trample", "mine", "melee", "projectile", "potion", "explosion", "combustion", "fall", "gravity", "void", "squash", "suffocation", "drowning", "starvation", "lightning", "cactus", "thorns"])),
+        children: &[],
+        template: "<cause id=\"{id}\">player</cause>",
+    },
+    ElementSpec { name: "relation", parent: Some(FP), label: "Damage relation", fields: ID, text: Some(Choice(&["neutral", "self", "ally", "enemy"])), children: &[], template: "<relation id=\"{id}\">enemy</relation>" },
+    ElementSpec { name: "entity", parent: Some(FP), label: "Entity", fields: ID, text: Some(Text), children: &[], template: "<entity id=\"{id}\">arrow</entity>" },
+    ElementSpec { name: "mob", parent: Some(FP), label: "Mob", fields: ID, text: Some(Text), children: &[], template: "<mob id=\"{id}\">zombie</mob>" },
+    ElementSpec { name: "spawn", parent: Some(FP), label: "Spawn reason", fields: ID, text: Some(Text), children: &[], template: "<spawn id=\"{id}\">natural</spawn>" },
     // --- Regions ---
     ElementSpec {
         name: "apply",
@@ -851,7 +1030,25 @@ static ELEMENTS: &[ElementSpec] = &[
         name: "portal",
         parent: None,
         label: "Portal",
-        fields: &[f("region", Ref(R), "Step in here"), f("destination", Ref(R), "Arrive here"), f("filter", Ref(F), "Who can use it"), f("sound", Bool, "Play a sound")],
+        fields: &[
+            f("id", Text, "Optional id"),
+            f("region", Ref(R), "Step in here"),
+            f("destination", Ref(R), "Arrive at a random spot in here"),
+            f("yaw", Text, "Facing on arrival: 0 south, 90 west, 180 north, -90 east; @180 turns them around"),
+            f("pitch", Text, "Looking up (negative) or down (positive); @ for relative"),
+            f("x", Text, "Move to this x, or @5 to move 5 along"),
+            f("y", Text, "Move to this y, or @5 to move 5 up"),
+            f("z", Text, "Move to this z, or @5 to move 5 along"),
+            f("filter", Ref(F), "Who can use it"),
+            f("forward", Ref(F), "Who can go through from the entrance"),
+            f("reverse", Ref(F), "Who can come back from the destination"),
+            f("transit", Ref(F), "Who can go either way"),
+            f("bidirectional", Bool, "Also works from the destination back"),
+            f("smooth", Bool, "Keep momentum and view through the move"),
+            f("sound", Bool, "Play a sound"),
+            f("protect", Bool, "Players can't build near either end"),
+            f("observers", Bool, "Observers can use it too"),
+        ],
         text: None,
         children: &[],
         template: "<portal region=\"\" destination=\"\"/>",
@@ -920,6 +1117,8 @@ const CONTROL_POINT: &[Field] = &[
     f("name", Text, "Shown on the scoreboard"),
     f("capture", Ref(R), "Stand here to capture"),
     f("progress", Ref(R), "Blocks that show capture progress"),
+    f("captured", Ref(R), "Blocks recoloured to show who owns it"),
+    f("visual-materials", Ref(F), "Which blocks in those regions change colour (a material filter)"),
     f("capture-time", Duration, "Time to capture alone"),
     f("capture-rule", Choice(&["exclusive", "majority", "lead"]), "How contested captures work"),
     f("time-multiplier", Number, "Faster capture per extra player"),
@@ -963,8 +1162,41 @@ pub fn element(parent: Option<&str>, name: &str) -> Option<&'static ElementSpec>
 pub fn field(parent: Option<&str>, name: &str, attr: &str) -> Option<&'static Field> {
     element(parent, name)
         .map(|e| e.fields)
-        .or_else(|| module(name).map(|m| m.fields))
+        .or_else(|| module(name).map(|_| module_fields(name)))
         .and_then(|fields| fields.iter().find(|f| f.name == attr))
+}
+
+/// Modules whose children aren't alike, so a setting on the container means nothing.
+const NO_SHARED: &[&str] = &["filters", "regions", "modes"];
+
+/// A module's settings: its own, then every option of the elements it holds.
+/// PGM reads an attribute missing on an element from its parents, so
+/// `<control-points permanent="true">` sets it for every point. Options that
+/// only make sense per element (ids, names, places) are left out.
+pub fn module_fields(tag: &str) -> &'static [Field] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static [Field]>>> = OnceLock::new();
+    let Some(m) = module(tag) else { return &[] };
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(f) = cache.lock().expect("not poisoned").get(tag) {
+        return f;
+    }
+    let mut out: Vec<Field> = m.fields.to_vec();
+    if !NO_SHARED.contains(&tag) {
+        for child in m.children {
+            let Some(spec) = element(Some(tag), child) else { continue };
+            for f in spec.fields {
+                let per_element = matches!(f.name, "id" | "name") || matches!(f.kind, Kind::Vector | Kind::Ref(Namespace::Region) | Kind::Refs(Namespace::Region));
+                if !per_element && !out.iter().any(|o| o.name == f.name) {
+                    out.push(*f);
+                }
+            }
+        }
+    }
+    let leaked: &'static [Field] = Box::leak(out.into_boxed_slice());
+    cache.lock().expect("not poisoned").insert(tag.to_string(), leaked);
+    leaked
 }
 
 #[cfg(test)]
@@ -996,5 +1228,49 @@ mod tests {
         assert_eq!(element(Some("kit"), "item").unwrap().label, "Item");
         assert_eq!(element(Some("wools"), "wool").unwrap().label, "Wool");
         assert_eq!(field(Some("wools"), "wool", "monument").unwrap().kind, Kind::Ref(Namespace::Region));
+    }
+
+    #[test]
+    fn every_filter_has_a_form() {
+        let grouped: Vec<&str> = FILTER_GROUPS.iter().flat_map(|(_, g)| g.iter().copied()).collect();
+        let mut a = grouped.clone();
+        let mut b = FILTERS.to_vec();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "the add menu and the filter list disagree");
+        for f in FILTERS {
+            assert!(element(Some("filters"), f).is_some(), "no form for <{f}>");
+            assert!(element(Some("not"), f).is_some(), "no form for <{f}> inside <not>");
+        }
+        // Names shared with other modules keep their own forms there.
+        assert_eq!(element(Some("kit"), "effect").unwrap().label, "Potion effect");
+        assert_eq!(element(Some("filters"), "effect").unwrap().label, "Has an effect");
+    }
+
+    #[test]
+    fn every_reference_field_counts_as_a_use() {
+        // A filter or region picked in a form must show as used where it's picked.
+        let fields = MODULES.iter().flat_map(|m| m.fields.iter()).chain(ELEMENTS.iter().flat_map(|e| e.fields.iter()));
+        for f in fields.filter(|f| f.name != "id") {
+            let ns = match f.kind {
+                Kind::Ref(ns) | Kind::Refs(ns) => ns,
+                _ => continue,
+            };
+            assert_eq!(crate::pgm::attr_namespace(f.name).map(|(n, _)| n), Some(ns), "`{}` isn't counted as a reference", f.name);
+        }
+    }
+
+    #[test]
+    fn containers_offer_their_childrens_options() {
+        for attr in ["neutral-state", "permanent", "incremental"] {
+            assert_eq!(field(None, "control-points", attr).map(|f| f.kind), Some(Kind::Bool), "{attr}");
+            assert_eq!(field(None, "hills", attr).map(|f| f.kind), Some(Kind::Bool), "{attr}");
+        }
+        assert!(field(None, "control-points", "capture-time").is_some());
+        // Per-point things stay per point.
+        assert!(field(None, "control-points", "id").is_none());
+        assert!(field(None, "control-points", "capture").is_none());
+        assert!(field(None, "spawns", "kit").is_some());
+        assert!(module_fields("filters").is_empty());
     }
 }

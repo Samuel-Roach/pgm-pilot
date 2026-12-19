@@ -97,6 +97,19 @@ impl Camera {
         self.target += (-right * dx + up * dy) * per_px;
     }
 
+    /// Moves over the map like walking: `forward` along the view's heading,
+    /// `right` across it and `up` straight up, each −1 to 1, for `dt` seconds.
+    /// Further out, it moves faster.
+    pub fn walk(&mut self, forward: f32, right: f32, up: f32, dt: f32) {
+        let ahead = Vec3::new(-self.yaw.sin(), 0., -self.yaw.cos());
+        let side = ahead.cross(Vec3::Y);
+        let speed = (self.distance * 0.9).clamp(8., 400.);
+        let dir = ahead * forward + side * right + Vec3::Y * up;
+        if dir.length_squared() > 0. {
+            self.target += dir.normalize() * speed * dt;
+        }
+    }
+
     pub fn zoom(&mut self, factor: f32) {
         self.distance = (self.distance / factor).clamp(3., 3000.);
     }

@@ -19,6 +19,8 @@ pub enum Namespace {
     Team,
     Kit,
     Objective,
+    /// A monument mode (`<mode id="gold-mode">`), picked by cores and monuments.
+    Mode,
     Other,
 }
 
@@ -30,6 +32,7 @@ impl Namespace {
             Namespace::Team => "team",
             Namespace::Kit => "kit",
             Namespace::Objective => "objective",
+            Namespace::Mode => "mode",
             Namespace::Other => "feature",
         }
     }
@@ -45,20 +48,24 @@ const FILTER_ELEMENTS: &[&str] = &[
     "kill-streak", "random", "time", "cause", "class", "void", "flying", "crouching", "sprinting", "walking",
     "can-fly", "effect", "filter", "same-team", "attacker", "victim", "spawn", "structural-load", "variable",
     "score", "players", "after", "pulse", "match-phase", "match-started", "match-running", "match-finished",
+    "participating", "observing", "alive", "dead", "grounded", "gliding", "riptiding", "lives", "completed",
+    "captured", "touched", "flag-carried", "flag-dropped", "flag-returned", "flag-captured", "carrying-flag",
+    "rank", "countdown", "offset", "blocks", "entity", "mob", "relation", "player", "always", "never",
 ];
 
 /// Attributes whose value is an id (or a comma-separated list of ids).
-fn attr_namespace(attr: &str) -> Option<(Namespace, bool)> {
+pub(crate) fn attr_namespace(attr: &str) -> Option<(Namespace, bool)> {
     use Namespace::*;
     Some(match attr {
-        "region" | "spawn-region" | "player-region" | "capture" | "progress" | "indicator" | "destination" => (Region, false),
+        // Keep in step with the forms: a test checks every reference field is here.
+        "region" | "spawn-region" | "player-region" | "capture" | "progress" | "indicator" | "destination" | "captured" | "monument" => (Region, false),
         "filter" | "enter" | "leave" | "block" | "block-place" | "block-break" | "block-physics" | "use" | "trigger"
-        | "renew-filter" | "player-filter" | "capture-filter" | "replace-filter" | "shuffle-filter" | "build-filter" => {
-            (Filter, false)
-        }
+        | "renew-filter" | "player-filter" | "capture-filter" | "replace-filter" | "shuffle-filter" | "build-filter"
+        | "pickup-filter" | "visual-materials" | "forward" | "reverse" | "transit" | "when" => (Filter, false),
         "team" | "owner" => (Team, false),
         "kit" | "lend-kit" => (Kit, false),
         "parents" => (Kit, true),
+        "modes" => (Mode, true),
         _ => return None,
     })
 }
@@ -71,6 +78,7 @@ fn definition_namespace(doc: &Document, el: NodeId) -> Namespace {
             Some("filters") => return Namespace::Filter,
             Some("teams") => return Namespace::Team,
             Some("kits") => return Namespace::Kit,
+            Some("modes") => return Namespace::Mode,
             Some(
                 "wools" | "destroyables" | "cores" | "flags" | "control-points" | "hills" | "payloads" | "monuments",
             ) => return Namespace::Objective,
@@ -159,7 +167,8 @@ impl FeatureIndex {
                 let raw = doc.slice(value.clone());
                 if list {
                     let mut offset = value.start;
-                    for part in raw.split(',') {
+                    // Kits list parents with commas; modes are listed with spaces.
+                    for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
                         let trimmed = part.trim();
                         if !trimmed.is_empty() {
                             let lead = part.len() - part.trim_start().len();
@@ -207,11 +216,11 @@ impl FeatureIndex {
     /// may be defined in an included file, so only regions and teams are checked.
     /// Objective ids are not checked yet: PGM gives some objectives default ids.
     pub fn unresolved(&self, has_includes: bool) -> Vec<&Reference> {
-        const BUILT_IN_FILTERS: &[&str] = &["always", "never"];
         self.references
             .iter()
             .filter(|r| match r.ns {
-                Namespace::Region | Namespace::Team => true,
+                Namespace::Region => !BUILT_IN_REGIONS.contains(&r.id.as_str()),
+                Namespace::Team => true,
                 Namespace::Filter => !has_includes && !BUILT_IN_FILTERS.contains(&r.id.as_str()),
                 Namespace::Kit => !has_includes,
                 _ => false,
@@ -354,3 +363,8 @@ pub fn outline(doc: &Document) -> Vec<OutlineItem> {
     }
     items
 }
+
+/// Regions every map has without defining them.
+pub const BUILT_IN_REGIONS: &[&str] = &["everywhere", "nowhere"];
+/// Filters every map has without defining them.
+pub const BUILT_IN_FILTERS: &[&str] = &["always", "never"];

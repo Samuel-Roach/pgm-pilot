@@ -272,6 +272,57 @@ pub fn prune_copy(world: &Path, dest: &Path, keep: impl Fn(i32, i32) -> bool) ->
     Ok(report)
 }
 
+/// Writes the map folder PGM loads: `level.dat`, the map's `region/` (and
+/// `entities/` on 1.17+, which holds item frames, armour stands and
+/// paintings) keeping only the chunks `keep` accepts, and `map.png` if the
+/// world has one. Everything else in the world folder (player data, stats,
+/// other dimensions…) is left out. `map.xml` is the caller's to write.
+/// `dest` must not exist yet; the original is never touched.
+pub fn pgm_copy(world: &Path, dest: &Path, keep: impl Fn(i32, i32) -> bool) -> Result<PruneReport> {
+    if dest.exists() {
+        bail!("{} already exists", dest.display());
+    }
+    let world = world.canonicalize()?;
+    let Some((_, region_dir)) = find_region_dir(&world) else { bail!("no region folder in {}", world.display()) };
+    if !world.join("level.dat").is_file() {
+        bail!("no level.dat in {}", world.display());
+    }
+    std::fs::create_dir_all(dest)?;
+    std::fs::copy(world.join("level.dat"), dest.join("level.dat"))?;
+    if world.join("map.png").is_file() {
+        std::fs::copy(world.join("map.png"), dest.join("map.png"))?;
+    }
+    // Custom map items (`data/map_3.dat`); the rest of `data/` isn't needed.
+    if let Ok(entries) = std::fs::read_dir(world.join("data")) {
+        for path in entries.flatten().map(|e| e.path()) {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("map_") && name.ends_with(".dat") {
+                std::fs::create_dir_all(dest.join("data"))?;
+                std::fs::copy(&path, dest.join("data").join(name))?;
+            }
+        }
+    }
+    // The map's dimension keeps its folder: a Nether map's region stays in `DIM-1/`.
+    let dim_root = region_dir.parent().unwrap().to_path_buf();
+    let rel = dim_root.strip_prefix(&world).unwrap_or(Path::new("")).to_path_buf();
+    let mut report = PruneReport::default();
+    for folder in ["region", "entities"] {
+        let src = dim_root.join(folder);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = dest.join(&rel).join(folder);
+        std::fs::create_dir_all(&dst)?;
+        for entry in std::fs::read_dir(&src)? {
+            let path = entry?.path();
+            if parse_region_name(&path).is_some() {
+                prune_region(&path, &dst.join(path.file_name().unwrap()), &keep, &mut report, folder == "region")?;
+            }
+        }
+    }
+    Ok(report)
+}
+
 fn prune_region(src: &Path, dst: &Path, keep: &dyn Fn(i32, i32) -> bool, report: &mut PruneReport, count: bool) -> Result<()> {
     let (rx, rz) = parse_region_name(src).expect("checked by caller");
     let mut region = Region::from_stream(File::open(src)?)?;
@@ -297,4 +348,47 @@ fn prune_region(src: &Path, dst: &Path, keep: &dyn Fn(i32, i32) -> bool, report:
         report.region_files += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pgm_copy_tests {
+    use super::*;
+
+    #[test]
+    fn writes_only_what_pgm_loads() {
+        let base = std::env::temp_dir().join(format!("pgm-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let world = base.join("world");
+        for d in ["region", "entities", "playerdata", "stats", "DIM-1/region"] {
+            std::fs::create_dir_all(world.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(world.join("data")).unwrap();
+        for f in ["level.dat", "map.png", "playerdata/someone.dat", "stats/someone.json", "uid.dat", "session.lock", "data/map_3.dat", "data/raids.dat"] {
+            std::fs::write(world.join(f), b"x").unwrap();
+        }
+        for folder in ["region", "entities"] {
+            let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(world.join(folder).join("r.0.0.mca")).unwrap();
+            let mut r = Region::create(file).unwrap();
+            r.write_chunk(0, 0, b"kept").unwrap();
+            r.write_chunk(1, 0, b"pruned").unwrap();
+        }
+        let dest = base.join("out");
+        let report = pgm_copy(&world, &dest, |x, z| (x, z) == (0, 0)).unwrap();
+        assert_eq!((report.kept, report.removed), (1, 1));
+        let mut found: Vec<String> = Vec::new();
+        fn list(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    list(&p, root, out);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        list(&dest, &dest, &mut found);
+        found.sort();
+        assert_eq!(found, ["data/map_3.dat", "entities/r.0.0.mca", "level.dat", "map.png", "region/r.0.0.mca"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

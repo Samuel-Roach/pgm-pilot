@@ -268,12 +268,22 @@ mod model_tests {
         let s = shapes(&doc);
         let spawn = s.iter().find(|s| s.id.as_deref() == Some("red-spawn")).unwrap();
         assert_eq!(spawn.shape, Shape::Cuboid { min: [0., 0., 0.], max: [4., 4., 4.] });
-        assert_eq!(spawn.role, Role::Spawn);
+        // Its name says spawn, but only an enter rule uses it: roles come from use, teams from names.
+        assert_eq!(spawn.role, Role::Protection);
         assert_eq!(spawn.team.as_deref(), Some("red-team"));
         let point = s.iter().find(|s| s.kind == "point").unwrap();
         assert_eq!((point.role, point.team.as_deref()), (Role::Spawn, Some("red-team")));
         let mid = s.iter().find(|s| s.id.as_deref() == Some("mid")).unwrap();
         assert!(matches!(mid.shape, Shape::Circle { radius, .. } if radius.is_infinite()));
+    }
+
+    #[test]
+    fn kit_applies_make_kit_areas() {
+        let doc = Document::parse("<map>\n<regions>\n<cuboid id=\"a\" min=\"0,0,0\" max=\"1,1,1\"/>\n<cuboid id=\"b\" min=\"0,0,0\" max=\"1,1,1\"/>\n<apply kit=\"k\" region=\"a\"/>\n<apply kit=\"k\" enter=\"never\" region=\"b\"/>\n</regions>\n</map>");
+        let s = shapes(&doc);
+        let role = |id: &str| s.iter().find(|s| s.id.as_deref() == Some(id)).unwrap().role;
+        assert_eq!(role("a"), Role::KitArea);
+        assert_eq!(role("b"), Role::Protection);
     }
 
     #[test]
@@ -357,4 +367,92 @@ fn people_move_between_authors_and_contributors() {
     assert_eq!(meta.contributors.len(), 1);
     assert_eq!(meta.contributors[0].uuid.as_deref(), Some("b-2"));
     assert_eq!(meta.contributors[0].name.as_deref(), Some("Bob"));
+}
+
+#[test]
+fn built_in_regions_and_filters_resolve() {
+    let doc = Document::parse("<map>\n<regions>\n<apply region=\"everywhere\" block=\"never\"/>\n<apply region=\"nowhere\" enter=\"always\"/>\n<apply region=\"nope\" enter=\"never\"/>\n</regions>\n</map>");
+    let index = FeatureIndex::build(&doc);
+    let missing: Vec<&str> = index.unresolved(false).iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(missing, vec!["nope"]);
+}
+
+#[test]
+fn turned_copies() {
+        use crate::model::Shape;
+        use crate::regions::{Turn, copy_id, duplicate_xml, turn_shape};
+        let c = [0., 0.];
+        // A quarter turn clockwise takes east to south.
+        assert_eq!(Turn::Cw90.apply(10., 0., c), (0., 10.));
+        assert_eq!(Turn::Half.apply(10., 5., c), (-10., -5.));
+        let cube = Shape::Cuboid { min: [2., 0., 4.], max: [6., 10., 8.] };
+        assert_eq!(turn_shape(&cube, Turn::Half, c), Shape::Cuboid { min: [-6., 0., -8.], max: [-2., 10., -4.] });
+        assert_eq!(turn_shape(&cube, Turn::MirrorX, c), Shape::Cuboid { min: [-6., 0., 4.], max: [-2., 10., 8.] });
+        // The block at 0..1 turned half about 0 is the block at -1..0.
+        assert_eq!(turn_shape(&Shape::Block([0., 5., 0.]), Turn::Half, c), Shape::Block([-1., 5., -1.]));
+        assert_eq!(turn_shape(&Shape::Block([0., 5., 0.]), Turn::Cw90, c), Shape::Block([-1., 5., 0.]));
+        // Yaw follows: facing south (0) turned clockwise faces west (90).
+        assert_eq!(Turn::Cw90.yaw(0.), 90.);
+        assert_eq!(Turn::Half.yaw(90.), -90.);
+
+        let doc = Document::parse(r#"<map><teams><team id="red-team"/><team id="blue-team"/></teams><regions><cuboid id="red-spawn" min="2,0,4" max="6,10,8"/><union id="red-base"><region id="red-spawn"/><cuboid min="0,0,0" max="1,1,1"/></union></regions></map>"#);
+        let base = doc.elements().find(|&e| doc.attr_value(e, "id").as_deref() == Some("red-base")).unwrap();
+        let mut taken = Vec::new();
+        let mut extra = Vec::new();
+        let xml = duplicate_xml(&doc, base, Turn::Half, c, &mut |old| {
+            let id = copy_id(&doc, old, true, &taken);
+            taken.push(id.clone());
+            id
+        }, &mut extra)
+        .unwrap();
+        assert!(xml.starts_with("<union id=\"blue-base\">"), "{xml}");
+        assert!(xml.contains("<region id=\"blue-spawn\"/>"), "{xml}");
+        assert!(xml.contains("<cuboid min=\"-1,0,-1\" max=\"0,1,0\"/>"), "{xml}");
+        assert_eq!(extra, vec!["<cuboid id=\"blue-spawn\" min=\"-6,0,-8\" max=\"-2,10,-4\"/>".to_string()]);
+        // In place keeps the members and every attribute.
+        let spawn = doc.elements().find(|&e| doc.attr_value(e, "id").as_deref() == Some("red-spawn")).unwrap();
+        let same = duplicate_xml(&doc, spawn, Turn::InPlace, c, &mut |old| copy_id(&doc, old, false, &[]), &mut Vec::new()).unwrap();
+        assert_eq!(same, "<cuboid id=\"red-spawn-copy\" min=\"2,0,4\" max=\"6,10,8\"/>");
+    }
+
+#[test]
+fn spawn_facings_inherit_and_follow_regions() {
+    let doc = Document::parse(r#"<map><spawns yaw="90"><spawn team="red" region="red-spawn"/><spawn team="blue" yaw="-90" pitch="10"><point>0,64,0</point></spawn><default><point>5,70,5</point></default></spawns><regions><cuboid id="red-spawn" min="0,0,0" max="4,4,4"/></regions></map>"#);
+    let f = crate::model::spawn_facings(&doc);
+    let angles: Vec<(f64, f64)> = f.iter().map(|x| (x.2, x.3)).collect();
+    assert_eq!(angles, vec![(90., 0.), (-90., 10.), (90., 0.)]);
+    assert_eq!(doc.name(f[0].0), Some("cuboid"));
+}
+
+#[test]
+fn elements_move_with_their_lines() {
+    let text = "<spawns>\n    <spawn team=\"a\"/>\n    <spawn team=\"b\"/>\n    <spawn team=\"c\"/>\n</spawns>";
+    let doc = Document::parse(text);
+    let spawns: Vec<_> = doc.elements().filter(|&e| doc.name(e) == Some("spawn")).collect();
+    let moved = crate::edit::apply_edits(text, &crate::regions::move_element(&doc, spawns[2], spawns[0], false));
+    assert_eq!(moved, "<spawns>\n    <spawn team=\"c\"/>\n    <spawn team=\"a\"/>\n    <spawn team=\"b\"/>\n</spawns>");
+    let moved = crate::edit::apply_edits(text, &crate::regions::move_element(&doc, spawns[0], spawns[2], true));
+    assert_eq!(moved, "<spawns>\n    <spawn team=\"b\"/>\n    <spawn team=\"c\"/>\n    <spawn team=\"a\"/>\n</spawns>");
+}
+
+#[test]
+fn duplicates_follow_their_original_with_fresh_ids() {
+    let text = "<map>\n  <filters>\n    <all id=\"only-red\">\n      <team id=\"inner\">red</team>\n    </all>\n  </filters>\n</map>\n";
+    let doc = crate::syntax::Document::parse(text);
+    let el = doc.elements().find(|&n| doc.name(n) == Some("all")).unwrap();
+    let (edit, id) = crate::regions::duplicate_after(&doc, el).unwrap();
+    assert_eq!(id.as_deref(), Some("only-red-copy"));
+    let out = crate::edit::apply_edits(text, &[edit]);
+    assert!(out.contains("    </all>\n    <all id=\"only-red-copy\">\n      <team id=\"inner-copy\">red</team>\n    </all>\n  </filters>"), "{out}");
+}
+
+#[test]
+fn modes_are_picked_by_id_with_spaces() {
+    let text = "<map>\n<cores modes=\"gold-mode glass-mode\"><core team=\"red\" region=\"c\"/></cores>\n<modes>\n<mode id=\"gold-mode\" after=\"10m\" material=\"gold block\"/>\n<mode id=\"glass-mode\" after=\"15m\" material=\"glass\"/>\n</modes>\n</map>\n";
+    let doc = crate::syntax::Document::parse(text);
+    let index = crate::pgm::FeatureIndex::build(&doc);
+    for id in ["gold-mode", "glass-mode"] {
+        assert!(index.definition(crate::pgm::Namespace::Mode, id).is_some(), "{id} defined");
+        assert_eq!(index.references_to(crate::pgm::Namespace::Mode, id).count(), 1, "{id} used");
+    }
 }

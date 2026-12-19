@@ -223,7 +223,7 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
                                 }
                                 let idx = *legacy_ids.entry((b.id, b.data)).or_insert_with(|| {
                                     // Modern names, so colours and textures are found the same way for every version.
-                                    palette.intern(b.modern_name(), String::new())
+                                    palette.intern(b.modern_name(), b.modern_props())
                                 });
                                 out[y << 8 | z << 4 | x] = idx;
                                 any = true;
@@ -232,6 +232,19 @@ pub fn load_voxels(world: &Path) -> Result<Voxels> {
                     }
                     if any {
                         sections.push((s.y as i32, out));
+                    }
+                }
+                // Banner colours and head kinds live in block entities in 1.8.
+                for t in &lc.tiles {
+                    let Some((_, sec)) = sections.iter_mut().find(|(y, _)| *y == t.y.div_euclid(16)) else { continue };
+                    let i = (t.y.rem_euclid(16) as usize) << 8 | (t.z.rem_euclid(16) as usize) << 4 | t.x.rem_euclid(16) as usize;
+                    let cur = sec[i] as usize;
+                    if cur == 0 {
+                        continue;
+                    }
+                    if let Some((name, props)) = t.refine(&palette.names[cur]) {
+                        let props = props.unwrap_or_else(|| palette.props[cur].clone());
+                        sec[i] = palette.intern(name, props);
                     }
                 }
             } else {

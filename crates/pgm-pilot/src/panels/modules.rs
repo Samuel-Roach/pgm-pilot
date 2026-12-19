@@ -183,7 +183,7 @@ pub fn build_row(doc: &Document, el: NodeId, lines: &pgm_xml::syntax::LineIndex)
     let attrs: Vec<(String, String)> = data
         .map(|d| d.attrs.iter().map(|a| (doc.slice(a.name.clone()).to_string(), a.value.clone().map(|v| pgm_xml::syntax::unescape(doc.slice(v)).into_owned()).unwrap_or_default())).collect())
         .unwrap_or_default();
-    let fields: &'static [Field] = spec.map(|s| s.fields).or_else(|| schema::module(&name).map(|m| m.fields)).unwrap_or(&[]);
+    let fields: &'static [Field] = spec.map(|s| s.fields).or_else(|| schema::module(&name).map(|_| schema::module_fields(&name))).unwrap_or(&[]);
     let unset = fields.iter().filter(|f| !attrs.iter().any(|(n, _)| n == f.name)).collect();
     let has_child_elements = doc.child_elements(el).next().is_some();
     let text_kind = spec.and_then(|s| s.text).or_else(|| schema::module(&name).and_then(|m| m.text));
@@ -232,7 +232,15 @@ pub fn build_row(doc: &Document, el: NodeId, lines: &pgm_xml::syntax::LineIndex)
 pub(crate) fn options(kind: Kind, ids: &HashMap<Namespace, Vec<String>>) -> Option<Vec<String>> {
     let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     Some(match kind {
-        Kind::Ref(ns) | Kind::Refs(ns) => ids.get(&ns).cloned().unwrap_or_default(),
+        Kind::Ref(ns) | Kind::Refs(ns) => {
+            // PGM's own regions and filters, then the map's.
+            let built_in: &[&str] = match ns {
+                Namespace::Region => pgm_xml::pgm::BUILT_IN_REGIONS,
+                Namespace::Filter => pgm_xml::pgm::BUILT_IN_FILTERS,
+                _ => &[],
+            };
+            built_in.iter().map(|s| s.to_string()).chain(ids.get(&ns).cloned().unwrap_or_default()).collect()
+        }
         Kind::ChatColor => v(schema::CHAT_COLORS),
         Kind::DyeColor => v(schema::DYE_COLORS),
         Kind::Choice(c) => v(c),
@@ -247,6 +255,7 @@ pub(crate) fn kind_hint(kind: Kind) -> &'static str {
         Kind::Vector => "x,y,z",
         Kind::Ref(ns) | Kind::Refs(ns) => ns.label(),
         Kind::Material => "e.g. iron sword",
+        Kind::Materials => "e.g. obsidian",
         _ => "",
     }
 }
@@ -258,6 +267,11 @@ fn swatch_of(kind: Kind, name: &str) -> Option<[u8; 3]> {
         Kind::DyeColor => Some(pgm_world::colors::block_color(&format!("{}_wool", name.trim().replace(' ', "_")))),
         _ => None,
     }
+}
+
+/// What PGM does when an on/off setting isn't written.
+pub(crate) fn bool_default(attr: &str) -> bool {
+    matches!(attr, "show" | "required" | "craftable" | "discard-potion-bottles" | "repairable" | "sound" | "protect")
 }
 
 pub(crate) fn menu() -> gpui::Div {
@@ -344,6 +358,91 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Removes every `<tag>` element under `<map>`, and goes back to Map info.
+    pub fn remove_module(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let t = tag.to_string();
+        self.edit_doc(cx, |doc| {
+            let Some(root) = doc.root_element() else { return Vec::new() };
+            doc.child_elements(root).filter(|&c| doc.name(c) == Some(t.as_str())).map(|c| regions::remove_element(doc, c)).collect()
+        });
+        let label = schema::module(tag).map(|m| m.label.to_string()).unwrap_or_else(|| format!("<{tag}>"));
+        self.meta_section = "info".into();
+        self.message = Some((format!("Removed {label}. ⌘Z brings it back."), false));
+        cx.notify();
+    }
+
+    /// A `;`-separated material list: a chip per material, and a picker to add one.
+    fn materials_field(&mut self, key: &str, path: &str, attr: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let have: Vec<String> = value.split(';').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+        let add_key = format!("{key}+add");
+        let (p, a, h) = (path.to_string(), attr.to_string(), have.clone());
+        let picker = self.material_field(add_key.clone(), "", window, cx, move |this, m, cx| {
+            let m = m.trim().to_string();
+            if !m.is_empty() && !h.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
+                let mut l = h.clone();
+                l.push(m);
+                this.set_module_attr(&p, &a, &l.join(";"), cx);
+            }
+            if let Some(i) = this.module_inputs.get(&format!("{}@{}+add", p, a)).cloned() {
+                i.update(cx, |i, cx| i.set_content("", cx));
+            }
+        });
+        // Adding waits for Enter or a pick: a half-typed name isn't added on blur.
+        if let Some(i) = self.module_inputs.get(&add_key) {
+            i.update(cx, |i, _| {
+                i.commit_on_blur = false;
+                i.placeholder = "Add a material".into();
+            });
+        }
+        let chips = have.iter().enumerate().map(|(i, m)| {
+            let (p, a, h) = (path.to_string(), attr.to_string(), have.clone());
+            let label = crate::catalog::variant_label(m).unwrap_or_else(|| m.replace('_', " "));
+            div()
+                .id(SharedString::from(format!("{key}-chip-{i}")))
+                .group(SharedString::from(format!("{key}-chip-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(4.))
+                .pr(px(2.))
+                .rounded(px(theme::R))
+                .bg(color(theme::RAISED))
+                .child(crate::panels::kit::glyph(m, 28., None))
+                .child(div().text_size(px(13.)).child(label))
+                .child(
+                    theme::danger_icon_button(SharedString::from(format!("{key}-rm-{i}")), "close")
+                        .tooltip(|_, cx| cx.new(|_| Tooltip("Remove".into())).into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let l: Vec<String> = h.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| x.clone()).collect();
+                            this.set_module_attr(&p, &a, &l.join(";"), cx);
+                        })),
+                )
+        });
+        div().flex().flex_col().gap(px(6.)).when(!have.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(chips))).child(picker).into_any_element()
+    }
+
+    /// Puts a copy of an element (a filter, kit, spawn…) right after it, ids renamed.
+    pub(crate) fn duplicate_module_element(&mut self, path: &str, cx: &mut Context<Self>) {
+        let p = path.to_string();
+        let mut made = None;
+        self.edit_doc(cx, |doc| {
+            resolve(doc, &p)
+                .and_then(|el| regions::duplicate_after(doc, el))
+                .map(|(e, id)| {
+                    made = Some(id);
+                    e
+                })
+                .into_iter()
+                .collect()
+        });
+        self.message = Some((match made {
+            Some(Some(id)) => format!("Duplicated as `{id}`. ⌘Z undoes."),
+            _ => "Duplicated. ⌘Z undoes.".into(),
+        }, false));
+        cx.notify();
+    }
+
     pub(crate) fn remove_module_element(&mut self, path: &str, cx: &mut Context<Self>) {
         let p = path.to_string();
         self.edit_doc(cx, |doc| resolve(doc, &p).map(|el| regions::remove_element(doc, el)).into_iter().collect());
@@ -354,7 +453,9 @@ impl Workspace {
     /// A select-style trigger that opens a menu of `opts` below it.
     pub(crate) fn render_picker(&mut self, key: &str, path: &str, attr: &str, kind: Kind, value: Option<&str>, opts: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
         let multi = matches!(kind, Kind::Refs(_));
-        let current: Vec<String> = value.unwrap_or("").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        // Modes are listed with spaces (`gold-mode glass-mode`); other lists with commas.
+        let sep = if kind == Kind::Refs(Namespace::Mode) { " " } else { "," };
+        let current: Vec<String> = value.unwrap_or("").split(|c: char| c == ',' || c.is_ascii_whitespace()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let open = self.module_popup.as_deref() == Some(key);
         let exiting = !open && self.popup_exit.as_deref() == Some(key);
         let shown: SharedString = if current.is_empty() { kind_hint(kind).to_string().into() } else { current.join(", ").into() };
@@ -407,6 +508,26 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_value(&p, &a, &o2, cx)))
                 }))
             } else {
+                // Regions are listed under the outliner's folders.
+                let (opts, heads): (Vec<String>, Vec<Option<String>>) = match kind {
+                    Kind::Ref(Namespace::Region) | Kind::Refs(Namespace::Region) => {
+                        let secs = self.region_sections(opts);
+                        let titled = secs.iter().any(|s| s.0.is_some());
+                        let mut o = Vec::new();
+                        let mut h = Vec::new();
+                        for (name, list) in secs {
+                            for (j, id) in list.into_iter().enumerate() {
+                                h.push((j == 0 && titled).then(|| name.clone().unwrap_or_else(|| "Not in a folder".into())));
+                                o.push(id);
+                            }
+                        }
+                        (o, h)
+                    }
+                    _ => {
+                        let h = vec![None; opts.len()];
+                        (opts, h)
+                    }
+                };
                 let empty = opts.is_empty();
                 menu()
                     .min_w(px(220.))
@@ -415,8 +536,9 @@ impl Workspace {
                     .child(
                         div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().overflow_y_scroll().children(opts.into_iter().enumerate().map(|(i, o)| {
                             let on = current.contains(&o);
+                            let head = heads[i].clone();
                             let (p, a, cur, o2) = (path.to_string(), attr.to_string(), current.clone(), o.clone());
-                            div()
+                            let row = div()
                                 .id(SharedString::from(format!("{key}-o-{i}")))
                                 .flex()
                                 .items_center()
@@ -431,12 +553,17 @@ impl Workspace {
                                     let v = if multi {
                                         let mut c = cur.clone();
                                         if on { c.retain(|x| x != &o2) } else { c.push(o2.clone()) }
-                                        c.join(",")
+                                        c.join(sep)
                                     } else {
                                         o2.clone()
                                     };
                                     this.set_value(&p, &a, &v, cx);
-                                }))
+                                }));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(head.map(|h| div().flex().items_center().gap(px(6.)).px(px(theme::S2)).pt(px(if i == 0 { 4. } else { 10. })).pb(px(2.)).text_size(px(11.)).text_color(color(theme::INK_3)).child(icon("folder-plain", 12.).text_color(color(theme::INK_3))).child(h)))
+                                .child(row)
                         })),
                     )
             };
@@ -444,6 +571,14 @@ impl Workspace {
             wrap = wrap.child(motion::dropdown(body, format!("{key}-{}", self.seq), open, theme::CONTROL_H + 4.));
         }
         wrap.into_any_element()
+    }
+
+    /// The value an element would take for `attr` from the elements around it.
+    pub(crate) fn inherited_attr(&self, path: &str, attr: &str, cx: &Context<Self>) -> Option<String> {
+        let editor = self.editor()?;
+        let doc = editor.read(cx).doc();
+        let el = resolve(doc, path)?;
+        doc.ancestors(el).find_map(|a| doc.attr_value(a, attr).map(|v| v.into_owned()))
     }
 
     /// Sets an attribute, or the element's text when `attr` is `#text`.
@@ -487,7 +622,26 @@ impl Workspace {
             });
         let widget: AnyElement = match (kind, options(kind, ids)) {
             (_, Some(opts)) if wool_teams_now.is_some() => self.render_picker(&key, &p, "#wool-teams", Kind::Refs(Namespace::Team), wool_teams_now.as_deref(), opts, cx),
-            (Kind::Bool, _) => self.attr_switch(&p, &a, value.is_some_and(|v| v.trim() == "true"), cx).into_any_element(),
+            // Unset switches show what the element gets: a parent's setting (PGM passes those down), else PGM's default.
+            (Kind::Bool, _) => {
+                let inherited = if value.is_none() { self.inherited_attr(&p, &a, cx) } else { None };
+                let on = value.or(inherited.as_deref()).map_or(bool_default(field_name), |v| v.trim() == "true");
+                let switch = self.attr_switch(&p, &a, on, cx);
+                match inherited {
+                    Some(_) => div()
+                        .id(SharedString::from(format!("inh-{key}")))
+                        .opacity(0.6)
+                        .child(switch)
+                        .tooltip(|_, cx| cx.new(|_| Tooltip("Set for all of them above · flip to set it for this one".into())).into())
+                        .into_any_element(),
+                    None => switch.into_any_element(),
+                }
+            }
+            (Kind::Material, _) => {
+                let (p2, a2) = (p.clone(), a.clone());
+                self.material_field(key.clone(), value.unwrap_or(""), window, cx, move |this, m, cx| this.set_module_attr(&p2, &a2, &m, cx))
+            }
+            (Kind::Materials, _) => self.materials_field(&key, &p, &a, value.unwrap_or(""), window, cx),
             (Kind::Choice(c), _) if c.len() <= 5 => div()
                 .flex()
                 .p(px(2.))
@@ -507,6 +661,8 @@ impl Workspace {
             }
         };
         let removable = value.is_some();
+        // An unset switch has nothing to remove or cancel: it's just at its default.
+        let bare_switch = value.is_none() && kind == Kind::Bool && !self.module_pending.contains(&key);
         let k2 = key.clone();
         let remove = theme::danger_icon_button(SharedString::from(format!("rm-{key}")), if removable { "trash" } else { "close" })
             .tooltip(move |_, cx| cx.new(|_| Tooltip(if removable { "Remove this setting".into() } else { "Cancel".into() })).into())
@@ -520,6 +676,33 @@ impl Workspace {
                 }
             }));
         let pulse = self.pulse.as_deref() == Some(key.as_str());
+        // A switch keeps its action right beside it: remove when set, else what it falls back to.
+        if kind == Kind::Bool {
+            let action: AnyElement = if value.is_some() {
+                div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(remove).into_any_element()
+            } else {
+                let from_parent = self.inherited_attr(&p, &a, cx).is_some();
+                div()
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .text_size(px(12.))
+                    .text_color(color(theme::INK_3))
+                    .child(if from_parent { "from all" } else { "default" })
+                    .into_any_element()
+            };
+            return div()
+                .id(SharedString::from(format!("field-{key}")))
+                .group(group.clone())
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(theme::S3))
+                .min_h(px(theme::CONTROL_H + 4.))
+                .child(name_el)
+                .child(div().flex().items_center().gap(px(theme::S2)).child(widget).child(action))
+                .when(pulse, |d| d.child(div().absolute().left(px(-12.)).top(px(15.)).size(px(6.)).child(motion::pulse_ring(SharedString::from(format!("pulse-{key}-{}", self.seq)), color(theme::ACCENT), 6.))))
+                .into_any_element();
+        }
         div()
             .id(SharedString::from(format!("field-{key}")))
             .group(group.clone())
@@ -531,7 +714,8 @@ impl Workspace {
             .child(name_el)
             .child(div().flex_1().min_w(px(0.)).child(widget))
             // Actions stay out of sight until the row is hovered.
-            .child(div().opacity(if removable { 0. } else { 1. }).group_hover(group, |s| s.opacity(1.)).child(remove))
+            .when(!bare_switch, |d| d.child(div().opacity(if removable { 0. } else { 1. }).group_hover(group, |s| s.opacity(1.)).child(remove)))
+            .when(bare_switch, |d| d.child(div().w(px(28.))))
             .when(pulse, |d| d.child(div().absolute().left(px(-12.)).top(px(15.)).size(px(6.)).child(motion::pulse_ring(SharedString::from(format!("pulse-{key}-{}", self.seq)), color(theme::ACCENT), 6.))))
             .into_any_element()
     }
@@ -540,24 +724,38 @@ impl Workspace {
     pub(crate) fn render_fields(&mut self, row: &Row, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let mut body = div().flex().flex_col();
         let parent = row.parent.as_deref();
-        for (name, value) in &row.attrs {
+        // One fixed order, the schema's, set or not: flipping a switch or
+        // removing a setting never moves a row. Every on/off setting shows (at
+        // its default when unset), as do fields being added.
+        let fields: &'static [Field] = schema::element(parent, &row.name).map(|e| e.fields).or_else(|| schema::module(&row.name).map(|_| schema::module_fields(&row.name))).unwrap_or(&[]);
+        for f in fields {
+            match row.attrs.iter().find(|(n, _)| n == f.name) {
+                Some((name, value)) => body = body.child(self.render_field(&row.path, name, Some(value), Some(f), ids, window, cx)),
+                None if f.kind == Kind::Bool || self.module_pending.contains(&format!("{}@{}", row.path, f.name)) => {
+                    body = body.child(self.render_field(&row.path, f.name, None, Some(f), ids, window, cx));
+                }
+                None => {}
+            }
+        }
+        // Attributes the schema doesn't know, as they're written.
+        for (name, value) in row.attrs.iter().filter(|(n, _)| !fields.iter().any(|f| f.name == n)) {
             let spec = schema::field(parent, &row.name, name);
             body = body.child(self.render_field(&row.path, name, Some(value), spec, ids, window, cx));
-        }
-        let pending: Vec<&'static Field> = row.unset.iter().copied().filter(|f| self.module_pending.contains(&format!("{}@{}", row.path, f.name))).collect();
-        for f in pending {
-            body = body.child(self.render_field(&row.path, f.name, None, Some(f), ids, window, cx));
         }
         if let Some((text, kind)) = &row.text {
             let key = format!("{}#text", row.path);
             let p = row.path.clone();
             let widget: AnyElement = match options(*kind, ids) {
                 Some(opts) => self.render_picker(&key, &row.path, "#text", *kind, Some(text), opts, cx),
+                None if *kind == Kind::Material => {
+                    let p = p.clone();
+                    self.material_field(key.clone(), text, window, cx, move |this, m, cx| this.set_module_text(&p, &m, cx))
+                }
                 None => self.module_input(key.clone(), text, *kind != Kind::Text, kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx)).into_any_element(),
             };
             body = body.child(div().flex().items_center().gap(px(theme::S3)).min_h(px(theme::CONTROL_H + 4.)).child(div().w(px(120.)).flex_none().text_color(color(theme::INK_2)).child("value")).child(div().flex_1().min_w(px(0.)).child(widget)).child(div().w(px(28.))));
         }
-        let unset = row.unset.clone();
+        let unset: Vec<&'static Field> = row.unset.iter().copied().filter(|f| f.kind != Kind::Bool).collect();
         body.child(div().pt(px(theme::S1)).child(self.add_property_menu(&row.path, &unset, cx)))
     }
 
@@ -571,6 +769,10 @@ impl Workspace {
                 let options = options(*kind, ids);
                 let widget: AnyElement = match options {
                     Some(opts) => self.render_picker(&key, &p, "#text", *kind, Some(text.as_str()), opts, cx),
+                    None if *kind == Kind::Material => {
+                        let p = p.clone();
+                        self.material_field(key.clone(), text, window, cx, move |this, m, cx| this.set_module_text(&p, &m, cx))
+                    }
                     None => self.module_input(key.clone(), text, !matches!(kind, Kind::Text | Kind::Material), kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx)).into_any_element(),
                 };
                 let group = SharedString::from(format!("inline-{key}"));
@@ -607,6 +809,20 @@ impl Workspace {
             .rounded(px(theme::R))
             .cursor_pointer()
             .hover(|s| s.bg(color(theme::SURFACE)))
+            // Drag a row onto a sibling to reorder them (spawns, kits, teams…).
+            .on_drag(RowDrag { path: row.path.clone(), label: row.label.clone() }, |d, _, _, cx| {
+                let t = d.label.clone();
+                cx.new(|_| RowChip(t))
+            })
+            .drag_over::<RowDrag>({
+                let parent = parent_path(&row.path).to_string();
+                move |s, d, _, _| if parent_path(&d.path) == parent { s.bg(color(theme::ACCENT_FILL)) } else { s }
+            })
+            .on_drop(cx.listener({
+                let to = row.path.clone();
+                move |this, d: &RowDrag, _, cx| this.move_module_row(&d.path, &to, cx)
+            }))
+            .child(div().w(px(8.)).ml(px(-6.)).opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(icon("grip", 12.).text_color(color(theme::INK_3))))
             .child(motion::chevron(SharedString::from(format!("chev-{}-{open}", row.path)), open, color(theme::INK_3)))
             .when_some(row.swatch, |d, c| d.child(theme::swatch(rgb3(c, 1.))))
             // The title keeps its room; the summary gives way first.
@@ -625,6 +841,13 @@ impl Workspace {
                         this.xml_open = true;
                         this.reveal(offset, w, cx);
                     })))
+                    .child({
+                        let p = path.clone();
+                        theme::icon_button(SharedString::from(format!("dup-{}", row.path)), "copy").tooltip(|_, cx| cx.new(|_| Tooltip("Duplicate".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.duplicate_module_element(&p, cx);
+                        }))
+                    })
                     .child({
                         let p = path.clone();
                         theme::danger_icon_button(SharedString::from(format!("del-{}", row.path)), "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
@@ -668,6 +891,15 @@ impl Workspace {
     }
 
     fn add_buttons(&self, path: &str, parent_name: &str, names: &'static [&'static str], cx: &mut Context<Self>) -> gpui::Div {
+        self.add_buttons_for(path, parent_name, names, cx)
+    }
+
+    /// "+ Label" buttons that add each child from its template.
+    pub(crate) fn add_buttons_for(&self, path: &str, parent_name: &str, names: &[&'static str], cx: &mut Context<Self>) -> gpui::Div {
+        // A long list (every filter) is one button and a grouped menu, not a wall of buttons.
+        if names.len() > 10 {
+            return self.add_menu(path, parent_name, names, cx);
+        }
         div().flex().flex_wrap().gap(px(theme::S1)).children(names.iter().map(|&n| {
             let label = schema::element(Some(parent_name), n).map(|s| s.label).unwrap_or(n);
             let p = path.to_string();
@@ -687,6 +919,55 @@ impl Workspace {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.add_module_child(&p, n, cx)))
         }))
+    }
+
+    /// "+ Add" with a menu of what can go here, in groups when they're filters.
+    fn add_menu(&self, path: &str, parent_name: &str, names: &[&'static str], cx: &mut Context<Self>) -> gpui::Div {
+        let key = format!("add-menu-{path}");
+        let open = self.module_popup.as_deref() == Some(key.as_str());
+        let exiting = !open && self.popup_exit.as_deref() == Some(key.as_str());
+        let groups: Vec<(&str, Vec<&'static str>)> = if names.iter().all(|n| schema::FILTERS.contains(n)) {
+            schema::FILTER_GROUPS.iter().map(|(g, list)| (*g, list.iter().copied().filter(|n| names.contains(n)).collect::<Vec<_>>())).filter(|(_, l)| !l.is_empty()).collect()
+        } else {
+            vec![("", names.to_vec())]
+        };
+        let what = if names.iter().all(|n| schema::FILTERS.contains(n)) { "Filter" } else { "Add" };
+        let k = key.clone();
+        let mut wrap = div().relative().flex().child(theme::quiet_button(SharedString::from(key.clone()), "plus", what).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))));
+        if open || exiting {
+            let mut list = div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().max_h(px(380.)).overflow_y_scroll().py(px(4.));
+            let mut n = 0usize;
+            for (g, items) in groups {
+                if !g.is_empty() {
+                    list = list.child(div().px(px(theme::S3)).pt(px(if n == 0 { 4. } else { 10. })).pb(px(2.)).text_size(px(11.)).text_color(color(theme::INK_3)).child(g));
+                }
+                for name in items {
+                    let label = schema::element(Some(parent_name), name).map(|s| s.label).unwrap_or(name);
+                    let p = path.to_string();
+                    list = list.child(
+                        div()
+                            .id((SharedString::from(format!("{key}-item")), n))
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::S2))
+                            .h(px(28.))
+                            .px(px(theme::S3))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(theme::RAISED_2)))
+                            .child(div().flex_1().child(label))
+                            .child(theme::mono(name).text_size(px(11.)).text_color(color(theme::INK_3)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_popup(cx);
+                                this.add_module_child(&p, name, cx);
+                            })),
+                    );
+                    n += 1;
+                }
+            }
+            let menu = menu().w(px(280.)).child(list).when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
+            wrap = wrap.child(motion::dropdown(menu, format!("{key}-{}", self.seq), open, 32.));
+        }
+        div().flex().child(wrap)
     }
 
     /// The section for one module tag: its settings, its elements and what can be added.
@@ -717,6 +998,10 @@ impl Workspace {
             .child(theme::h1(title))
             .child(div().id("about").child(icon("info", 16.).text_color(color(theme::INK_3))).tooltip(move |_, cx| cx.new(|_| Tooltip(about.clone())).into()))
             .child(div().flex_1())
+            .child({
+                let tag = tag.to_string();
+                theme::danger_icon_button("remove-module", "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove this module from the map (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.remove_module(&tag, cx)))
+            })
             // Room for the map.xml toggle in the corner.
             .child(div().w(px(36.)));
         if tag == "regions" {
@@ -728,6 +1013,20 @@ impl Workspace {
         }
         for c in &containers {
             if !c.attrs.is_empty() || c.text.is_some() || !c.unset.is_empty() {
+                // Settings here apply to every element below that doesn't set its own.
+                let shared = !c.addable.is_empty() && schema::module(tag).is_some_and(|m| m.fields.len() < schema::module_fields(tag).len());
+                if shared {
+                    col = col.child(
+                        div()
+                            .id(SharedString::from(format!("shared-{tag}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::S2))
+                            .child(theme::h2("For all of them"))
+                            .child(icon("info", 14.).text_color(color(theme::INK_3)))
+                            .tooltip(|_, cx| cx.new(|_| Tooltip("Set here, an option applies to every one below unless it sets its own.".into())).into()),
+                    );
+                }
                 col = col.child(self.render_fields(c, &ids, window, cx));
             }
             let default_open = c.children.len() <= 3;
@@ -804,3 +1103,58 @@ mod wool_tests {
         assert!(set_wool_teams(&doc, el, &[]).is_empty());
     }
 }
+
+/// A module row being dragged to a new place among its siblings.
+#[derive(Clone)]
+pub struct RowDrag {
+    pub path: String,
+    label: String,
+}
+
+struct RowChip(String);
+
+impl Render for RowChip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme::S2))
+            .h(px(32.))
+            .px(px(theme::S3))
+            .rounded(px(theme::R))
+            .bg(color(theme::RAISED_2))
+            .border_1()
+            .border_color(color(theme::HAIRLINE_STRONG))
+            .shadow_lg()
+            .text_color(color(theme::INK))
+            .font_weight(FontWeight::MEDIUM)
+            .child(icon("grip", 12.).text_color(color(theme::INK_3)))
+            .child(self.0.clone())
+    }
+}
+
+/// `7.2` → `7`; `7` → ``.
+pub(crate) fn parent_path(path: &str) -> &str {
+    path.rsplit_once('.').map_or("", |(p, _)| p)
+}
+
+impl Workspace {
+    /// Moves the row at `from` to where `to` is, among the same parent's children.
+    pub fn move_module_row(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to || parent_path(from) != parent_path(to) {
+            return;
+        }
+        let index = |p: &str| p.rsplit('.').next().and_then(|i| i.parse::<usize>().ok()).unwrap_or(0);
+        let after = index(from) < index(to);
+        let (f, t) = (from.to_string(), to.to_string());
+        self.edit_doc(cx, |doc| match (resolve(doc, &f), resolve(doc, &t)) {
+            (Some(a), Some(b)) => regions::move_element(doc, a, b, after),
+            _ => Vec::new(),
+        });
+        // Open rows follow their element to its new path.
+        self.module_toggled.clear();
+        self.seq += 1;
+        cx.notify();
+    }
+}
+

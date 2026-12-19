@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{IVec3, Vec2, Vec3};
 use gpui::{
@@ -71,7 +71,7 @@ impl DrawTool {
             DrawTool::Rectangle => "R",
             DrawTool::Cylinder => "C",
             DrawTool::Circle => "O",
-            DrawTool::Sphere => "S",
+            DrawTool::Sphere => "G",
             DrawTool::Block => "K",
             DrawTool::Point => "P",
         }
@@ -151,6 +151,50 @@ pub enum ViewportEvent {
     Delete(NodeId),
     /// The view's own controls changed its layers.
     LayersChanged,
+    /// The camera moved (at most every half second, and once when it stops).
+    CameraMoved,
+    /// A spawn's facing was turned: its yaw, and pitch when that changed too.
+    Face { spawn: NodeId, yaw: f64, pitch: Option<f64>, first: bool },
+}
+
+/// Which way players face at a spawn whose region is `shape`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Facing {
+    pub shape: NodeId,
+    pub spawn: NodeId,
+    /// Minecraft degrees: 0 south, 90 west, 180 north, -90 east.
+    pub yaw: f64,
+    /// Degrees; positive looks down.
+    pub pitch: f64,
+}
+
+/// A Minecraft yaw and pitch as a direction.
+pub fn facing_dir(yaw: f64, pitch: f64) -> Vec3 {
+    let (y, p) = (yaw.to_radians() as f32, pitch.to_radians() as f32);
+    Vec3::new(-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos())
+}
+
+/// The yaw of a direction seen from above.
+pub fn yaw_of(dx: f32, dz: f32) -> f64 {
+    ((-dx).atan2(dz) as f64).to_degrees()
+}
+
+/// The Minecraft yaw (-180 to 180) the orbit camera looks along.
+pub fn mc_yaw(cam_yaw: f32) -> f64 {
+    let y = (180. - (cam_yaw as f64).to_degrees()).rem_euclid(360.);
+    if y > 180. { y - 360. } else { y }
+}
+
+fn format_yaw(yaw: f64) -> String {
+    let r = yaw.round();
+    // -180 and 180 are the same way; show it one way.
+    pgm_xml::regions::format_num(if r == -180. { 180. } else { r })
+}
+
+/// A compass word for a yaw.
+pub fn compass(yaw: f64) -> &'static str {
+    const WORDS: [&str; 8] = ["south", "south-west", "west", "north-west", "north", "north-east", "east", "south-east"];
+    WORDS[(((yaw.rem_euclid(360.) + 22.5) / 45.) as usize) % 8]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,6 +205,8 @@ enum Handle {
     Radius,
     /// The top of a cylinder, or the top face of a cuboid: always moves up and down.
     Height,
+    /// The tip of a spawn's facing arrow: turns the yaw.
+    Yaw,
     /// The bottom face of a cuboid: always moves up and down.
     Bottom,
 }
@@ -219,6 +265,7 @@ pub fn role_color(role: Role) -> [u8; 3] {
         Role::ObserverSpawn => [230, 230, 230],
         Role::Objective => [242, 165, 74],
         Role::Protection => [195, 166, 255],
+        Role::KitArea => [120, 200, 160],
         Role::Other => [138, 145, 156],
     }
 }
@@ -235,6 +282,10 @@ pub struct Viewport {
     gpu: Option<Result<Gpu, String>>,
     mesh: Option<TerrainMesh>,
     pub camera: Camera,
+    /// Where to put the camera instead of framing the world (the map's last view).
+    pub restore_camera: Option<[f32; 6]>,
+    /// The camera last reported as moved, and when, so moves are reported at most every half second.
+    camera_said: (Option<[f32; 6]>, Option<Instant>, bool),
     pub preset: Preset,
     pub tool: DrawTool,
     pub look: Look,
@@ -258,7 +309,19 @@ pub struct Viewport {
     status: Option<String>,
     slider: Rc<Cell<Option<Bounds<Pixels>>>>,
     limit: (Vec3, Vec3),
+    /// Handles move in half blocks rather than whole ones.
+    pub snap_half: bool,
+    /// Where the map centre is marked, if it is.
+    center_mark: Option<[f64; 2]>,
+    /// Spawn facings, drawn as arrows.
+    facings: Vec<Facing>,
+    /// Walk keys held down, and when the camera last moved for them.
+    held: std::collections::BTreeSet<String>,
+    walk_last: Option<std::time::Instant>,
 }
+
+/// Keys that move the camera while held.
+const WALK_KEYS: [&str; 6] = ["w", "a", "s", "d", "q", "e"];
 
 impl EventEmitter<ViewportEvent> for Viewport {}
 
@@ -300,9 +363,16 @@ impl Viewport {
             frame_ms: 0.,
             focus: cx.focus_handle(),
             fitted: false,
+            restore_camera: None,
+            camera_said: (None, None, false),
             status: None,
             slider: Rc::new(Cell::new(None)),
             limit,
+            snap_half: false,
+            center_mark: None,
+            facings: Vec::new(),
+            held: Default::default(),
+            walk_last: None,
         }
     }
 
@@ -343,6 +413,46 @@ impl Viewport {
         if !self.layers.labels { 2 } else if self.layers.labels_selected { 1 } else { 0 }
     }
 
+    /// The camera as saved: target x, y, z, yaw, pitch, distance.
+    pub fn camera_pose(&self) -> [f32; 6] {
+        let c = self.camera;
+        [c.target.x, c.target.y, c.target.z, c.yaw, c.pitch, c.distance]
+    }
+
+    /// The camera as saved, once the view has placed it (before that it's
+    /// not where the map will open).
+    pub fn placed_camera(&self) -> Option<[f32; 6]> {
+        self.fitted.then(|| self.camera_pose())
+    }
+
+    /// Reports a moved camera, at most every half second; a move held back
+    /// is reported once things settle.
+    fn tell_camera(&mut self, cx: &mut Context<Self>) {
+        if !self.fitted {
+            return;
+        }
+        let pose = self.camera_pose();
+        if self.camera_said.0 == Some(pose) {
+            return;
+        }
+        let due = self.camera_said.1.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        if due {
+            self.camera_said = (Some(pose), Some(Instant::now()), false);
+            cx.emit(ViewportEvent::CameraMoved);
+        } else if !self.camera_said.2 {
+            self.camera_said.2 = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.camera_said.2 = false;
+                    v.camera_said.1 = None;
+                    v.tell_camera(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
     pub fn cycle_labels(&mut self, cx: &mut Context<Self>) {
         let next = (self.label_mode() + 1) % 3;
         let mut l = self.layers;
@@ -366,6 +476,54 @@ impl Viewport {
     fn world_box(&self) -> (Vec3, Vec3) {
         let (x0, z0, x1, z1) = self.voxels.bounds().unwrap_or((0, 0, 16, 16));
         (Vec3::new(x0 as f32, self.y_range.0 as f32, z0 as f32), Vec3::new(x1 as f32, self.y_range.1 as f32 + 1., z1 as f32))
+    }
+
+    /// The middle of the loaded world (x, z), to the nearest half block.
+    pub fn world_center(&self) -> [f64; 2] {
+        let (a, b) = self.world_box();
+        let c = (a + b) / 2.;
+        [(c.x as f64 * 2.).round() / 2., (c.z as f64 * 2.).round() / 2.]
+    }
+
+    pub fn set_facings(&mut self, f: Vec<Facing>, cx: &mut Context<Self>) {
+        if self.facings != f {
+            self.facings = f;
+            self.changed(cx);
+        }
+    }
+
+    /// The selected region's spawn facing, if it's a spawn's region.
+    pub fn selected_facing(&self) -> Option<Facing> {
+        let el = self.selected?;
+        self.facings.iter().find(|f| f.shape == el).copied()
+    }
+
+    /// Where a spawn's arrow starts (eye height over the middle of its floor) and how long it is.
+    fn arrow_of(&self, f: &Facing) -> Option<(Vec3, f32)> {
+        let s = self.shapes.iter().find(|s| s.element == f.shape)?;
+        let flat = matches!(s.shape, Shape::Rectangle { .. } | Shape::Circle { .. });
+        if !flat && !shape_is_bounded(&s.shape) {
+            return None;
+        }
+        let (a, b) = shape_box(&s.shape, self.limit);
+        let mid = (a + b) / 2.;
+        let floor = if flat {
+            // Flat shapes have no floor: stand on the ground in the middle.
+            let (x, z) = (mid.x.floor() as i32, mid.z.floor() as i32);
+            (self.voxels.min_y..self.voxels.max_y()).rev().find(|&y| self.voxels.get(x, y, z) != 0).map_or(a.y, |y| y as f32 + 1.)
+        } else {
+            a.y
+        };
+        let len = if flat { 4. } else { ((b - a).max_element() * 0.5).clamp(2.5, 8.) };
+        Some((Vec3::new(mid.x, floor + 1.62, mid.z), len))
+    }
+
+    /// Marks the map centre (x, z) in the view, or clears the mark.
+    pub fn set_center_mark(&mut self, at: Option<[f64; 2]>, cx: &mut Context<Self>) {
+        if self.center_mark != at {
+            self.center_mark = at;
+            self.changed(cx);
+        }
     }
 
     pub fn frame_world(&mut self, cx: &mut Context<Self>) {
@@ -442,6 +600,13 @@ impl Viewport {
 
     fn handles(&self) -> Vec<(Handle, Vec3)> {
         let Some(s) = self.selected.and_then(|el| self.shapes.iter().find(|s| s.element == el)) else { return Vec::new() };
+        // A spawn's arrow tip comes first, so it wins over a handle it overlaps.
+        let mut out: Vec<(Handle, Vec3)> = self.selected_facing().and_then(|f| self.arrow_of(&f).map(|(o, len)| (Handle::Yaw, o + facing_dir(f.yaw, f.pitch) * len))).into_iter().collect();
+        out.extend(self.shape_handles(s));
+        out
+    }
+
+    fn shape_handles(&self, s: &MapShape) -> Vec<(Handle, Vec3)> {
         let (a, b) = shape_box(&s.shape, self.limit);
         match s.shape {
             Shape::Cuboid { .. } => {
@@ -558,6 +723,32 @@ impl Viewport {
             self.finish_drag(e.position, cx);
         }
         let ray = self.ray(e.position);
+        // Turning a spawn's facing by its arrow tip.
+        if let Some(Drag::Handle { element, handle: Handle::Yaw, first, .. }) = &self.drag {
+            let (el, first) = (*element, *first);
+            let Some((o, dir)) = ray else { return };
+            let Some(f) = self.facings.iter().find(|f| f.shape == el).copied() else { return };
+            let Some((origin, _)) = self.arrow_of(&f) else { return };
+            let Some(hit) = ray_plane_y(o, dir, origin.y) else { return };
+            let d = hit - origin;
+            if d.x.abs() + d.z.abs() < 0.2 {
+                return;
+            }
+            // 15° steps; hold Option for single degrees.
+            let step = if e.modifiers.alt { 1. } else { 15. };
+            let mut yaw = (yaw_of(d.x, d.z) / step).round() * step;
+            if yaw <= -180. {
+                yaw += 360.;
+            }
+            if yaw != f.yaw || first {
+                if let Some(Drag::Handle { first, .. }) = &mut self.drag {
+                    *first = false;
+                }
+                self.status = Some(format!("Facing {} ({}°) · hold Option for single degrees", compass(yaw), yaw));
+                cx.emit(ViewportEvent::Face { spawn: f.spawn, yaw, pitch: None, first });
+            }
+            return;
+        }
         match &mut self.drag {
             Some(Drag::Camera { last, start, moved, pan }) => {
                 let delta = e.position - *last;
@@ -594,11 +785,12 @@ impl Viewport {
                 let vertical = e.modifiers.shift || matches!(handle, Handle::Height | Handle::Bottom);
                 let hit = if vertical { ray_plane_facing(o, dir, *grab) } else { ray_plane_y(o, dir, grab.y) };
                 let Some(hit) = hit else { return };
-                let shape = reshape(*start, *handle, *grab, hit, vertical);
+                let step = if self.snap_half { 0.5 } else { 1. };
+                let shape = reshape(*start, *handle, *grab, hit, vertical, step);
                 if shape != *start || !*first {
                     let ev = ViewportEvent::Reshape { element: *element, shape, first: *first };
                     *first = false;
-                    self.status = Some(format!("{} · snap 1 block{}", handle_label(*handle), if vertical { "" } else { " · hold Shift to move up and down" }));
+                    self.status = Some(format!("{} · snap {}{}", handle_label(*handle), if step < 1. { "½ block" } else { "1 block" }, if vertical { "" } else { " · hold Shift to move up and down" }));
                     cx.emit(ev);
                 }
                 return;
@@ -627,6 +819,7 @@ impl Viewport {
                     Handle::Corner(_) => "Drag to move this corner · hold Shift to move it up or down",
                     Handle::Center => "Drag to move · hold Shift to move up or down",
                     Handle::Radius => "Drag to change the radius",
+                    Handle::Yaw => "Drag to turn which way players face",
                 }
                 .to_string()
             });
@@ -702,9 +895,17 @@ impl Viewport {
         cx.notify();
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         if k.modifiers.platform || k.modifiers.control {
+            return;
+        }
+        // W A S D move the camera over the map, Q and E down and up, for as long as they're held.
+        if WALK_KEYS.contains(&k.key.as_str()) {
+            if self.held.insert(k.key.clone()) {
+                self.walk_last = Some(std::time::Instant::now());
+                window.refresh();
+            }
             return;
         }
         match k.key.as_str() {
@@ -724,7 +925,8 @@ impl Viewport {
             "v" => self.set_tool(DrawTool::Select, cx),
             "b" => self.set_tool(DrawTool::Cuboid, cx),
             "c" => self.set_tool(DrawTool::Cylinder, cx),
-            "s" => self.set_tool(DrawTool::Sphere, cx),
+            "g" => self.set_tool(DrawTool::Sphere, cx),
+            "n" => self.toggle_snap(cx),
             "p" => self.set_tool(DrawTool::Point, cx),
             "r" => self.set_tool(DrawTool::Rectangle, cx),
             "o" => self.set_tool(DrawTool::Circle, cx),
@@ -736,6 +938,38 @@ impl Viewport {
             },
             _ => {}
         }
+    }
+
+    fn on_key_up(&mut self, e: &gpui::KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.held.remove(&e.keystroke.key) {
+            cx.notify();
+        }
+    }
+
+    /// Moves the camera for the walk keys held since the last frame.
+    fn walk(&mut self, window: &mut Window) {
+        if self.held.is_empty() {
+            self.walk_last = None;
+            return;
+        }
+        // Keys let go while focus was elsewhere would otherwise keep walking.
+        if !self.focus.is_focused(window) {
+            self.held.clear();
+            self.walk_last = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = self.walk_last.map_or(0., |t| (now - t).as_secs_f32()).min(0.1);
+        self.walk_last = Some(now);
+        let axis = |pos: &str, neg: &str| (self.held.contains(pos) as i32 - self.held.contains(neg) as i32) as f32;
+        self.camera.walk(axis("w", "s"), axis("d", "a"), axis("e", "q"), dt);
+        window.request_animation_frame();
+    }
+
+    pub fn toggle_snap(&mut self, cx: &mut Context<Self>) {
+        self.snap_half = !self.snap_half;
+        self.status = Some(if self.snap_half { "Moving snaps to half blocks (N)".into() } else { "Moving snaps to whole blocks (N)".into() });
+        cx.notify();
     }
 
     // --- Frames ------------------------------------------------------------
@@ -770,6 +1004,34 @@ impl Viewport {
             };
             push_shape(&mut tris, &mut lines, &s.shape, self.limit, rgb, fill, line);
         }
+        if self.layers.spawns {
+            for f in &self.facings {
+                let Some((o, len)) = self.arrow_of(f) else { continue };
+                let selected = self.selected == Some(f.shape);
+                let rgb = self.shapes.iter().find(|s| s.element == f.shape).map(|s| shape_color(s, &self.team_colors)).unwrap_or([255, 255, 255]);
+                let col = if selected { [255, 255, 255, 255] } else { [rgb[0], rgb[1], rgb[2], 230] };
+                let dir = facing_dir(f.yaw, f.pitch);
+                let tip = o + dir * len;
+                let side = dir.cross(Vec3::Y).normalize_or(Vec3::X) * 0.45;
+                let back = tip - dir * 0.9;
+                mesh::push_line(&mut lines, o, tip, col);
+                mesh::push_line(&mut lines, tip, back + side, col);
+                mesh::push_line(&mut lines, tip, back - side, col);
+                // A ring at the start, so the arrow reads from far off.
+                for k in 0..12 {
+                    let (a0, a1) = (k as f32 / 12. * std::f32::consts::TAU, (k + 1) as f32 / 12. * std::f32::consts::TAU);
+                    mesh::push_line(&mut lines, o + Vec3::new(a0.cos(), 0., a0.sin()) * 0.3, o + Vec3::new(a1.cos(), 0., a1.sin()) * 0.3, col);
+                }
+            }
+        }
+        if let Some([x, z]) = self.center_mark {
+            let y = self.y_range.1.min(self.slice_max) as f32 + 1.05;
+            let (x, z) = (x as f32, z as f32);
+            let col = [255, 214, 102, 220];
+            mesh::push_line(&mut lines, Vec3::new(x - 3., y, z), Vec3::new(x + 3., y, z), col);
+            mesh::push_line(&mut lines, Vec3::new(x, y, z - 3.), Vec3::new(x, y, z + 3.), col);
+            mesh::push_line(&mut lines, Vec3::new(x, y - 2., z), Vec3::new(x, y + 6., z), col);
+        }
         if let Some(d) = &self.draft {
             push_shape(&mut tris, &mut lines, &d.shape(), self.limit, [91, 155, 255], 80, 255);
         } else if self.tool != DrawTool::Select {
@@ -780,6 +1042,71 @@ impl Viewport {
             }
         }
         (tris, lines)
+    }
+
+    /// A fixed, near-isometric picture of the map for `map.png`: seen from
+    /// the south-east at about 35°, framed to `area` (x0, z0, x1, z1 in
+    /// blocks; the whole world if `None`), drawn at four times `w`×`h` and
+    /// scaled down for smooth edges. `None` until the 3D view has started.
+    pub fn render_map_image(&mut self, area: Option<(i32, i32, i32, i32)>, w: u32, h: u32) -> Option<image::RgbaImage> {
+        const SS: u32 = 4;
+        let (mut a, mut b) = self.world_box();
+        if let Some((x0, z0, x1, z1)) = area {
+            a.x = x0 as f32;
+            a.z = z0 as f32;
+            b.x = x1 as f32;
+            b.z = z1 as f32;
+        }
+        // Long lens from far away: close to isometric, without its distortion.
+        let mut cam = Camera { target: (a + b) / 2., yaw: 45f32.to_radians(), pitch: 35f32.to_radians(), distance: 1., fov_y: 8f32.to_radians() };
+        let aspect = w as f32 / h as f32;
+        let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z })).collect();
+        // Fit the box's outline in the picture, centred.
+        let dir = cam.offset().normalize();
+        let right = Vec3::Y.cross(dir).normalize();
+        let up = dir.cross(right);
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        let mut depth = 0f32;
+        for c in &corners {
+            let d = *c - cam.target;
+            let p = Vec2::new(d.dot(right), d.dot(up));
+            lo = lo.min(p);
+            hi = hi.max(p);
+            depth = depth.max(d.dot(dir).abs());
+        }
+        let mid = (lo + hi) / 2.;
+        cam.target += right * mid.x + up * mid.y;
+        let half = ((hi.y - lo.y) / 2.).max((hi.x - lo.x) / 2. / aspect) * 1.06;
+        cam.distance = half / (cam.fov_y / 2.).tan() + depth;
+        // Start the renderer if the 3D view hasn't been shown yet.
+        if self.gpu.is_none() {
+            self.gpu = Some(Gpu::new().map_err(|e| format!("{e:#}")));
+        }
+        let Some(Ok(gpu)) = &mut self.gpu else { return None };
+        if let Some(mesh) = self.mesh.take() {
+            gpu.upload_terrain(&mesh.vertices, &mesh.indices, &mesh.translucent);
+            if let Some(atlas) = &mesh.atlas {
+                gpu.set_atlas(atlas);
+            }
+        }
+        let vp = cam.view_proj(aspect);
+        let uniforms = Uniforms {
+            view_proj: vp.to_cols_array_2d(),
+            eye: cam.eye().extend(1.).into(),
+            // Everything shown, no fog.
+            params: [self.y_range.1 as f32 + 1., 1e7, 2e7, 0.],
+            fog_color: [0.753, 0.847, 1.0, 1.],
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+        };
+        let mut pixels = gpu.render(w * SS, h * SS, &uniforms, [0.753, 0.847, 1.0], &[], &[]).ok()?;
+        // The GPU writes BGRA.
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let big = image::RgbaImage::from_raw(w * SS, h * SS, pixels)?;
+        // The view's own frame is drawn again with the next render.
+        self.cache = None;
+        Some(image::imageops::resize(&big, w, h, image::imageops::FilterType::Triangle))
     }
 
     fn render_frame(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Option<Arc<RenderImage>> {
@@ -810,11 +1137,16 @@ impl Viewport {
         }
         let cam = self.camera;
         let fog_start = cam.distance * 1.5 + 64.;
+        let schematic = self.look == Look::Schematic;
+        let vp = cam.view_proj(w as f32 / h as f32);
+        // Textured blocks fade into the sky's horizon; the schematic look stays on the dark background.
+        let fog = if schematic { [0.059, 0.067, 0.082, 1.] } else { [0.753, 0.847, 1.0, 1.] };
         let uniforms = Uniforms {
-            view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
             eye: cam.eye().extend(1.).into(),
-            params: [self.slice_max as f32 + 1., fog_start, fog_start + 600., if self.look == Look::Schematic { 1. } else { 0. }],
-            fog_color: [0.059, 0.067, 0.082, 1.],
+            params: [self.slice_max as f32 + 1., fog_start, fog_start + 600., if schematic { 1. } else { 0. }],
+            fog_color: fog,
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
         };
         let t = Instant::now();
         let pixels = match gpu.render(w, h, &uniforms, [0.059, 0.067, 0.082], &tris, &lines) {
@@ -846,6 +1178,7 @@ fn shape_is_bounded(s: &Shape) -> bool {
 
 fn handle_label(h: Handle) -> &'static str {
     match h {
+        Handle::Yaw => "Facing",
         Handle::Corner(bits) if bits == 7 => "Dragging max corner",
         Handle::Corner(0) => "Dragging min corner",
         Handle::Corner(_) => "Dragging corner",
@@ -857,8 +1190,10 @@ fn handle_label(h: Handle) -> &'static str {
 }
 
 /// The shape after moving one of its handles from `grab` to `hit`.
-fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool) -> Shape {
+/// The shape after dragging `handle` from `grab` to `hit`, snapped to `step` blocks.
+fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool, step: f64) -> Shape {
     let snap_half = |v: f32| ((v * 2.).round() / 2.) as f64;
+    let snap = |v: f32| (v as f64 / step).round() * step;
     match (start, handle) {
         (Shape::Cuboid { mut min, mut max }, Handle::Corner(bits)) => {
             let lo = [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])];
@@ -867,7 +1202,7 @@ fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool) 
             max = hi;
             let axes: &[usize] = if vertical { &[1] } else { &[0, 2] };
             for &axis in axes {
-                let v = hit[axis].round() as f64;
+                let v = snap(hit[axis]);
                 if bits & (1 << axis) != 0 {
                     max[axis] = v;
                 } else {
@@ -884,7 +1219,7 @@ fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool) 
             } else {
                 d.y = 0.;
             }
-            let d = [d.x.round() as f64, d.y.round() as f64, d.z.round() as f64];
+            let d = [snap(d.x), snap(d.y), snap(d.z)];
             let mv = |p: [f64; 3]| [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
             match s {
                 Shape::Cylinder { base, radius, height } => Shape::Cylinder { base: mv(base), radius, height },
@@ -904,15 +1239,15 @@ fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool) 
         }
         (Shape::Cuboid { min, max }, Handle::Height | Handle::Bottom) => {
             let (lo, hi) = (min[1].min(max[1]), min[1].max(max[1]));
-            let y = hit.y.round() as f64;
-            let (lo, hi) = if matches!(handle, Handle::Height) { (lo, y.max(lo + 1.)) } else { (y.min(hi - 1.), hi) };
+            let y = snap(hit.y);
+            let (lo, hi) = if matches!(handle, Handle::Height) { (lo, y.max(lo + step)) } else { (y.min(hi - step), hi) };
             let mut min = [min[0].min(max[0]), lo, min[2].min(max[2])];
             let mut max = [min[0].max(max[0]), hi, min[2].max(max[2])];
             (min[0], max[0]) = (min[0].min(max[0]), min[0].max(max[0]));
             (min[2], max[2]) = (min[2].min(max[2]), min[2].max(max[2]));
             Shape::Cuboid { min, max }
         }
-        (Shape::Cylinder { base, radius, .. }, Handle::Height) => Shape::Cylinder { base, radius, height: ((hit.y - base[1] as f32).round() as f64).max(1.) },
+        (Shape::Cylinder { base, radius, .. }, Handle::Height) => Shape::Cylinder { base, radius, height: snap(hit.y - base[1] as f32).max(step) },
         (s, _) => s,
     }
 }
@@ -920,7 +1255,9 @@ fn reshape(start: Shape, handle: Handle, grab: Vec3, hit: Vec3, vertical: bool) 
 // --- View ------------------------------------------------------------------
 
 impl Render for Viewport {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tell_camera(cx);
+        self.walk(window);
         let panel = |d: gpui::Div| d.bg(theme::alpha(theme::SURFACE, 0.92));
         // Select, then one button for the shape to draw, which opens a menu of them all.
         let tool_button = |id: &'static str, t: DrawTool, on: bool| {
@@ -991,9 +1328,26 @@ impl Render for Viewport {
                     cx.notify();
                 }));
             // It opens to the right of the toolbar, from its button.
-            gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(8.)).child(div().ml(px(44.)).mt(px(-36.)).child(motion::popover(menu, "shape-menu")))).with_priority(1)
+            gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(8.)).child(div().ml(px(44.)).mt(px(-36.)).occlude().child(motion::popover(menu, "shape-menu")))).with_priority(1)
         });
-        let tools = [select.into_any_element(), div().relative().child(shape_button).children(shape_menu).into_any_element()];
+        let half = self.snap_half;
+        let snap_button = div()
+            .id("tool-snap")
+            .size(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::R))
+            .cursor_pointer()
+            .font_family(theme::MONO)
+            .text_size(px(13.))
+            .when(half, |d| d.bg(color(theme::ACCENT_FILL)).text_color(color(theme::ACCENT)))
+            .when(!half, |d| d.text_color(color(theme::INK_2)).hover(|s| s.bg(color(theme::RAISED_2))))
+            .active(|s| s.opacity(0.8))
+            .child(if half { "½" } else { "1" })
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(if half { "Moving snaps to half blocks · click for whole blocks (N)".into() } else { "Moving snaps to whole blocks · click for half blocks (N)".into() })).into())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_snap(cx)));
+        let tools = [select.into_any_element(), div().relative().child(shape_button).children(shape_menu).into_any_element(), div().mx(px(6.)).my(px(2.)).h(px(1.)).bg(color(theme::HAIRLINE)).into_any_element(), snap_button.into_any_element()];
 
         let gpu_info = match &self.gpu {
             Some(Ok(g)) => format!("{} · {}k faces · {:.1} ms", g.adapter_name, self.mesh_faces / 1000, self.frame_ms),
@@ -1020,6 +1374,7 @@ impl Render for Viewport {
             .bg(color(theme::BG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_down))
@@ -1039,6 +1394,27 @@ impl Render for Viewport {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(tools),
             )
+            // A spawn's facing, when its region is selected.
+            .children(self.selected_facing().map(|f| {
+                let cam = self.camera;
+                panel(div().absolute().top(px(12.)).left(px(64.)).rounded(px(theme::R)).pl(px(10.)).pr(px(4.)).h(px(36.)).flex().items_center().gap(px(10.)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(icon("direction", 15.).text_color(color(theme::INK_2)))
+                    .child(div().text_color(color(theme::INK)).child(format!("Faces {} · yaw {}° · pitch {}°", compass(f.yaw), pgm_xml::regions::format_num(f.yaw), pgm_xml::regions::format_num(f.pitch))))
+                    .child(
+                        theme::quiet_button("face-camera", "target", "Use camera direction")
+                            .tooltip(|_, cx| cx.new(|_| Tooltip("Players here will face where the camera looks · drag the arrow tip to turn".into())).into())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let mut yaw = (180. - (cam.yaw as f64).to_degrees()).round();
+                                yaw = yaw.rem_euclid(360.);
+                                if yaw > 180. {
+                                    yaw -= 360.;
+                                }
+                                let pitch = (cam.pitch as f64).to_degrees().round().clamp(-90., 90.);
+                                cx.emit(ViewportEvent::Face { spawn: f.spawn, yaw, pitch: Some(pitch), first: true });
+                            })),
+                    )
+            }))
             // View chip.
             // Labels: one icon that cycles all (green) → selected only (white) → off (grey, struck through). L does the same.
             .child({
@@ -1096,6 +1472,57 @@ impl Render for Viewport {
                     .child(mono(lo.to_string()).text_size(px(11.)))
                     .child(div().text_size(px(10.)).text_color(color(theme::MUTED)).child("Y min")),
             )
+            // Compass: which way the camera faces, as a Minecraft yaw. Click to square up.
+            .child({
+                let yaw = mc_yaw(self.camera.yaw);
+                let tip = SharedString::from(format!("Facing {} · yaw {}° · click to turn to the nearest side", compass(yaw), format_yaw(yaw)));
+                panel(div().absolute().right(px(16.)).bottom(px(12.)).rounded(px(theme::R)))
+                    .child(
+                        div()
+                            .id("compass")
+                            .h(px(32.))
+                            .pl(px(6.))
+                            .pr(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(theme::R))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(theme::RAISED_2)))
+                            .active(|s| s.opacity(0.8))
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |b, _, window, _| {
+                                        let c = b.center();
+                                        let r = b.size.width / 2.;
+                                        // The ring, with north marked at the top.
+                                        window.paint_quad(gpui::quad(b, r, gpui::transparent_black(), px(1.), color(theme::HAIRLINE_STRONG), Default::default()));
+                                        window.paint_quad(gpui::fill(Bounds::new(point(c.x - px(1.), b.top() + px(1.)), size(px(2.), px(3.))), color(theme::INK_3)));
+                                        // The needle points where the camera looks, north up.
+                                        let d = facing_dir(yaw, 0.);
+                                        let (dx, dy) = (d.x, d.z);
+                                        let len = f32::from(r) - 4.;
+                                        let mut nb = PathBuilder::stroke(px(2.));
+                                        nb.move_to(point(c.x - px(dx * 3.), c.y - px(dy * 3.)));
+                                        nb.line_to(point(c.x + px(dx * len), c.y + px(dy * len)));
+                                        if let Ok(path) = nb.build() {
+                                            window.paint_path(path, color(theme::ACCENT));
+                                        }
+                                    },
+                                )
+                                .size(px(20.)),
+                            )
+                            .child(div().w(px(34.)).text_right().font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK)).child(format!("{}°", format_yaw(yaw))))
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let q = std::f32::consts::FRAC_PI_2;
+                                this.camera.yaw = (this.camera.yaw / q).round() * q;
+                                cx.notify();
+                            })),
+                    )
+            })
             // Status.
             .child(
                 panel(div().absolute().left(px(100.)).bottom(px(12.)).rounded(px(theme::R)).px(px(10.)).py(px(6.)).flex().gap(px(14.)).font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK)))
@@ -1104,7 +1531,7 @@ impl Render for Viewport {
                         // Idle: just the frame time; the controls and GPU are in its tooltip.
                         None => d.child(div().text_color(color(theme::INK_3)).child(gpu_info.rsplit(" · ").next().unwrap_or("").to_string())),
                     })
-                    .when_some(self.status.clone(), |d, s| d.child(div().text_color(color(theme::ERR)).child(s)))
+                    .when_some(self.status.clone(), |d, s| d.child(div().text_color(color(theme::INK_2)).child(s)))
                     .id("vp-status")
                     .tooltip(move |_, cx| cx.new(|_| Tooltip(help.clone())).into()),
             )
@@ -1154,6 +1581,10 @@ impl Element for ViewportElement {
                 let (a, b) = view.world_box();
                 view.camera.frame(a, b);
                 view.fitted = true;
+                if let Some(c) = view.restore_camera.take() {
+                    view.camera.target = Vec3::new(c[0], c[1], c[2]);
+                    (view.camera.yaw, view.camera.pitch, view.camera.distance) = (c[3], c[4], c[5]);
+                }
                 // PGM_PILOT_CAMERA=x,y,z,yaw,pitch,distance places the camera, for checking renders.
                 if let Some(c) = std::env::var("PGM_PILOT_CAMERA").ok().map(|v| v.split(',').filter_map(|n| n.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|c| c.len() == 6) {
                     view.camera.target = Vec3::new(c[0], c[1], c[2]);
@@ -1282,18 +1713,26 @@ mod tests {
     #[test]
     fn corner_handles_move_their_corner() {
         let start = Shape::Cuboid { min: [0., 0., 0.], max: [4., 4., 4.] };
-        let s = reshape(start, Handle::Corner(7), Vec3::new(4., 4., 4.), Vec3::new(6.2, 4., 5.6), false);
+        let s = reshape(start, Handle::Corner(7), Vec3::new(4., 4., 4.), Vec3::new(6.2, 4., 5.6), false, 1.);
         assert_eq!(s, Shape::Cuboid { min: [0., 0., 0.], max: [6., 4., 6.] });
-        let s = reshape(start, Handle::Corner(7), Vec3::new(4., 4., 4.), Vec3::new(9., 7.4, 9.), true);
+        let s = reshape(start, Handle::Corner(7), Vec3::new(4., 4., 4.), Vec3::new(9., 7.4, 9.), true, 1.);
         assert_eq!(s, Shape::Cuboid { min: [0., 0., 0.], max: [4., 7., 4.] });
-        let s = reshape(start, Handle::Corner(0), Vec3::ZERO, Vec3::new(-2., 0., 1.), false);
+        let s = reshape(start, Handle::Corner(0), Vec3::ZERO, Vec3::new(-2., 0., 1.), false, 1.);
         let _ = s;
         // The top face handle raises only the top, and never below the bottom.
         let flat = Shape::Cuboid { min: [0., 18., 0.], max: [28., 19., 18.] };
-        assert_eq!(reshape(flat, Handle::Height, Vec3::new(14., 19., 9.), Vec3::new(14., 30.2, 9.), true), Shape::Cuboid { min: [0., 18., 0.], max: [28., 30., 18.] });
-        assert_eq!(reshape(flat, Handle::Height, Vec3::new(14., 19., 9.), Vec3::new(14., 5., 9.), true), Shape::Cuboid { min: [0., 18., 0.], max: [28., 19., 18.] });
-        assert_eq!(reshape(flat, Handle::Bottom, Vec3::new(14., 18., 9.), Vec3::new(14., 10., 9.), true), Shape::Cuboid { min: [0., 10., 0.], max: [28., 19., 18.] });
-        let s = reshape(start, Handle::Corner(0), Vec3::ZERO, Vec3::new(-2., 0., 1.), false);
+        assert_eq!(reshape(flat, Handle::Height, Vec3::new(14., 19., 9.), Vec3::new(14., 30.2, 9.), true, 1.), Shape::Cuboid { min: [0., 18., 0.], max: [28., 30., 18.] });
+        assert_eq!(reshape(flat, Handle::Height, Vec3::new(14., 19., 9.), Vec3::new(14., 5., 9.), true, 1.), Shape::Cuboid { min: [0., 18., 0.], max: [28., 19., 18.] });
+        assert_eq!(reshape(flat, Handle::Bottom, Vec3::new(14., 18., 9.), Vec3::new(14., 10., 9.), true, 1.), Shape::Cuboid { min: [0., 10., 0.], max: [28., 19., 18.] });
+        let s = reshape(start, Handle::Corner(0), Vec3::ZERO, Vec3::new(-2., 0., 1.), false, 1.);
         assert_eq!(s, Shape::Cuboid { min: [-2., 0., 1.], max: [4., 4., 4.] });
+    }
+
+    #[test]
+    fn half_block_snapping() {
+        let start = Shape::Cuboid { min: [0., 0., 0.], max: [4., 4., 4.] };
+        assert_eq!(reshape(start, Handle::Corner(7), Vec3::new(4., 4., 4.), Vec3::new(6.3, 4., 5.6), false, 0.5), Shape::Cuboid { min: [0., 0., 0.], max: [6.5, 4., 5.5] });
+        let p = Shape::Point([1.5, 2., 1.5]);
+        assert_eq!(reshape(p, Handle::Center, Vec3::ZERO, Vec3::new(0.7, 0., 0.2), false, 0.5), Shape::Point([2., 2., 1.5]));
     }
 }

@@ -100,6 +100,7 @@ struct Jar {
     models: HashMap<String, Option<Value>>,
     layer_of: HashMap<String, u32>,
     images: Vec<image::RgbaImage>,
+    sheets: HashMap<String, Option<image::RgbaImage>>,
 }
 
 impl Jar {
@@ -129,6 +130,45 @@ impl Jar {
         let w = img.width();
         let frame = image::imageops::crop_imm(&img, 0, 0, w, w.min(img.height())).to_image();
         Some(if w == TILE { frame } else { image::imageops::resize(&frame, TILE, TILE, image::imageops::FilterType::Nearest) })
+    }
+
+    /// A whole texture sheet (entity textures are 64 px and wider).
+    fn sheet(&mut self, texture: &str) -> Option<image::RgbaImage> {
+        if let Some(s) = self.sheets.get(texture) {
+            return s.clone();
+        }
+        let img = (|| {
+            let mut f = self.zip.by_name(&format!("assets/minecraft/textures/{texture}.png")).ok()?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).ok()?;
+            Some(image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8())
+        })();
+        self.sheets.insert(texture.to_string(), img.clone());
+        img
+    }
+
+    /// A layer cut from part of a sheet: `rect` is x, y, width, height in
+    /// pixels of a sheet `width` wide (packs may scale it), turned upside
+    /// down if `flip`.
+    fn crop(&mut self, texture: &str, width: f32, rect: [f32; 4], flip: bool) -> Option<u32> {
+        let key = format!("{texture}#{rect:?}{flip}");
+        if let Some(&l) = self.layer_of.get(&key) {
+            return Some(l);
+        }
+        let sheet = self.sheet(texture)?;
+        let k = sheet.width() as f32 / width;
+        let [x, y, w, h] = rect.map(|v| (v * k).round() as u32);
+        if w == 0 || h == 0 || x + w > sheet.width() || y + h > sheet.height() {
+            return None;
+        }
+        let mut part = image::imageops::crop_imm(&sheet, x, y, w, h).to_image();
+        if flip {
+            part = image::imageops::flip_vertical(&part);
+        }
+        self.images.push(image::imageops::resize(&part, TILE, TILE, image::imageops::FilterType::Nearest));
+        let l = self.images.len() as u32 - 1;
+        self.layer_of.insert(key, l);
+        Some(l)
     }
 
     /// The texture's layer, loading it the first time.
@@ -475,7 +515,192 @@ fn as_cube(quads: &[Quad]) -> Option<[FaceTex; 6]> {
     faces.try_into().ok()
 }
 
+/// Where each face of a model box sits on an entity sheet, in mesh face
+/// order (up, down, north, south, east, west): Minecraft's box layout for a
+/// box `w` wide, `h` tall and `d` deep starting at `u, v`. North is the front.
+fn box_uv(u: f32, v: f32, w: f32, h: f32, d: f32) -> [[f32; 4]; 6] {
+    [[u + d, v, w, d], [u + d + w, v, w, d], [u + d, v + d, w, h], [u + 2. * d + w, v + d, w, h], [u, v + d, d, h], [u + d + w, v + d, d, h]]
+}
+
+/// A box of a hand-built model.
+struct Piece {
+    /// Corners in pixels (0–16 is the block).
+    from: [f32; 3],
+    to: [f32; 3],
+    uv: [[f32; 4]; 6],
+    /// Faces left out (hidden inside the model).
+    skip: [bool; 6],
+    tint: [u8; 3],
+}
+
+impl Piece {
+    fn new(from: [f32; 3], to: [f32; 3], uv: [[f32; 4]; 6]) -> Self {
+        Piece { from, to, uv, skip: [false; 6], tint: [255; 3] }
+    }
+}
+
+/// Quads for boxes cut from an entity sheet, turned `ry` degrees about the
+/// block's centre (north to east is 90). Chests' sheets are upside down.
+fn piece_quads(jar: &mut Jar, sheet: &str, width: f32, pieces: &[Piece], upside_down: bool, ry: f32) -> Vec<Quad> {
+    let mut out = Vec::new();
+    for p in pieces {
+        let (from, to) = (p.from.map(|v| v / 16.), p.to.map(|v| v / 16.));
+        for dir in 0..6 {
+            if p.skip[dir] {
+                continue;
+            }
+            // Upside-down sheets swap top for bottom and front for back.
+            let src = if upside_down { [1, 0, 3, 2, 4, 5][dir] } else { dir };
+            let Some(layer) = jar.crop(sheet, width, p.uv[src], upside_down && dir >= 2) else { continue };
+            let (pos, _) = face_corners(dir, from, to);
+            let mut pos = pos.map(|q| turn(q, 0., ry, [0.5; 3]));
+            let mut uv = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            let normal = turn(DIR_VEC[dir], 0., ry, [0.; 3]);
+            wind(&mut pos, &mut uv, normal);
+            out.push(Quad { pos, uv, tex: FaceTex { layer, tint: p.tint }, cull: None, normal });
+        }
+    }
+    out
+}
+
+const FACINGS: [(&str, f32); 4] = [("north", 0.), ("east", 90.), ("south", 180.), ("west", 270.)];
+
+fn when(pairs: &[(&str, &str)]) -> Cond {
+    Cond::All(pairs.iter().map(|(k, v)| (k.to_string(), vec![v.to_string()])).collect())
+}
+
+/// One part per facing, for blocks hung on a wall (built facing north).
+fn by_facing(jar: &mut Jar, sheet: &str, width: f32, pieces: &[Piece], upside_down: bool) -> Look {
+    Look::Variants(FACINGS.iter().map(|&(f, ry)| Part { when: when(&[("facing", f)]), quads: piece_quads(jar, sheet, width, pieces, upside_down, ry) }).collect())
+}
+
+/// One part per rotation (0–15, 0 facing south), for blocks standing on the floor.
+fn by_rotation(jar: &mut Jar, sheet: &str, width: f32, pieces: &[Piece]) -> Look {
+    Look::Variants(
+        (0..16)
+            .map(|r| {
+                let r = r.to_string();
+                let ry = 180. + r.parse::<f32>().unwrap_or(0.) * 22.5;
+                Part { when: when(&[("rotation", &r)]), quads: piece_quads(jar, sheet, width, pieces, false, ry) }
+            })
+            .collect(),
+    )
+}
+
+const DYES: [(&str, [u8; 3]); 16] = [
+    ("light_blue", [0x3a, 0xb3, 0xda]),
+    ("light_gray", [0x9d, 0x9d, 0x97]),
+    ("white", [0xf9, 0xff, 0xfe]),
+    ("orange", [0xf9, 0x80, 0x1d]),
+    ("magenta", [0xc7, 0x4e, 0xbd]),
+    ("yellow", [0xfe, 0xd8, 0x3d]),
+    ("lime", [0x80, 0xc7, 0x1f]),
+    ("pink", [0xf3, 0x8b, 0xaa]),
+    ("gray", [0x47, 0x4f, 0x52]),
+    ("cyan", [0x16, 0x9c, 0x9c]),
+    ("purple", [0x89, 0x32, 0xb8]),
+    ("blue", [0x3c, 0x44, 0xaa]),
+    ("brown", [0x83, 0x54, 0x32]),
+    ("green", [0x5e, 0x7c, 0x16]),
+    ("red", [0xb0, 0x2e, 0x26]),
+    ("black", [0x1d, 0x1d, 0x21]),
+];
+
+/// Chests, signs, banners and heads: the game draws these from entity
+/// sheets, not block models, so their shapes are built here.
+fn entity_look(jar: &mut Jar, block: &str) -> Option<Look> {
+    const T: f32 = 2. / 3.; // signs and banners are drawn at two thirds scale
+    if let Some(sheet) = match block {
+        "chest" => Some("entity/chest/normal"),
+        "trapped_chest" => Some("entity/chest/trapped"),
+        "ender_chest" => Some("entity/chest/ender"),
+        _ => None,
+    } {
+        // Double chests reach across to their other half: clockwise from
+        // the way they face for "left" (east when facing north).
+        let mut parts = Vec::new();
+        for (kind, x0, x1, lock) in [("single", 1., 15., 7.), ("left", 1., 16., 15.), ("right", 0., 15., 0.)] {
+            let lid_top = |x0: f32, x1: f32| {
+                let mut lid = Piece::new([x0, 10., 1.], [x1, 14., 15.], box_uv(0., 0., 14., 5., 14.));
+                let mut body = Piece::new([x0, 0., 1.], [x1, 10., 15.], box_uv(0., 19., 14., 10., 14.));
+                // The halves of a double chest meet without a wall between them.
+                lid.skip[1] = true;
+                body.skip[0] = true;
+                if kind == "left" {
+                    (lid.skip[4], body.skip[4]) = (true, true);
+                }
+                if kind == "right" {
+                    (lid.skip[5], body.skip[5]) = (true, true);
+                }
+                [body, lid]
+            };
+            let [body, lid] = lid_top(x0, x1);
+            let width = if kind == "single" { 2. } else { 1. };
+            let latch = Piece::new([lock, 7., 0.], [lock + width, 11., 1.], box_uv(0., 0., 2., 4., 1.));
+            let pieces = [body, lid, latch];
+            for &(f, ry) in &FACINGS {
+                parts.push(Part { when: when(&[("facing", f), ("type", kind)]), quads: piece_quads(jar, sheet, 64., &pieces, true, ry) });
+            }
+        }
+        return Some(Look::Variants(parts));
+    }
+    if block.ends_with("_sign") && !block.contains("hanging") {
+        let wood = block.trim_end_matches("_sign").trim_end_matches("_wall");
+        let sheet = format!("entity/signs/{wood}");
+        let board_uv = box_uv(0., 0., 24., 12., 2.);
+        if block.contains("_wall_") {
+            let board = Piece::new([0., 4.5, 16. - 2. * T], [16., 12.5, 16.], board_uv);
+            return Some(by_facing(jar, &sheet, 64., &[board], false));
+        }
+        let stick_top = 14. * T;
+        let board = Piece::new([0., stick_top, 8. - T], [16., stick_top + 12. * T, 8. + T], board_uv);
+        let stick = Piece::new([8. - T, 0., 8. - T], [8. + T, stick_top, 8. + T], box_uv(0., 14., 2., 14., 2.));
+        return Some(by_rotation(jar, &sheet, 64., &[board, stick]));
+    }
+    if block.ends_with("_banner") {
+        let colour = block.trim_end_matches("_banner").trim_end_matches("_wall");
+        let tint = DYES.iter().find(|(d, _)| *d == colour).map(|(_, c)| *c).unwrap_or([255; 3]);
+        let sheet = "entity/banner_base";
+        let (fw, fh) = (20. * T, 40. * T);
+        let x0 = 8. - fw / 2.;
+        if block.contains("_wall_") {
+            let bar = Piece::new([x0, 14.5, 16. - 2. * T], [x0 + fw, 14.5 + 2. * T, 16.], box_uv(0., 42., 20., 2., 2.));
+            let mut flag = Piece::new([x0, 14.5 - fh, 16. - 3. * T], [x0 + fw, 14.5, 16. - 2. * T], box_uv(0., 0., 20., 40., 1.));
+            flag.tint = tint;
+            return Some(by_facing(jar, sheet, 64., &[bar, flag], false));
+        }
+        let top = 42. * T;
+        let pole = Piece::new([8. - T, 0., 8. - T], [8. + T, top, 8. + T], box_uv(44., 0., 2., 42., 2.));
+        let bar = Piece::new([x0, top - 2. * T, 8. - T], [x0 + fw, top, 8. + T], box_uv(0., 42., 20., 2., 2.));
+        let mut flag = Piece::new([x0, top - 2. * T - fh, 8. - 2. * T], [x0 + fw, top - 2. * T, 8. - T], box_uv(0., 0., 20., 40., 1.));
+        flag.tint = tint;
+        return Some(by_rotation(jar, sheet, 64., &[pole, bar, flag]));
+    }
+    let head = block.replace("_wall_", "_");
+    let (sheet, width, w) = match head.as_str() {
+        "skeleton_skull" => ("entity/skeleton/skeleton", 64., 8.),
+        "wither_skeleton_skull" => ("entity/skeleton/wither_skeleton", 64., 8.),
+        "zombie_head" => ("entity/zombie/zombie", 64., 8.),
+        "creeper_head" => ("entity/creeper/creeper", 64., 8.),
+        // Players' own skins need the internet; the default skin stands in.
+        "player_head" => ("entity/player/wide/steve", 64., 8.),
+        "piglin_head" => ("entity/piglin/piglin", 64., 10.),
+        _ => return None,
+    };
+    let x0 = 8. - w / 2.;
+    let (y0, z0) = if block.contains("_wall_") { (4., 8.) } else { (0., 4.) };
+    let mut pieces = vec![Piece::new([x0, y0, z0], [x0 + w, y0 + 8., z0 + 8.], box_uv(0., 0., w, 8., 8.))];
+    if head == "player_head" {
+        // The hat layer, a little larger, mostly see-through.
+        pieces.push(Piece::new([x0 - 0.25, y0, z0 - 0.25], [x0 + w + 0.25, y0 + 8.25, z0 + 8.25], box_uv(32., 0., 8., 8., 8.)));
+    }
+    Some(if block.contains("_wall_") { by_facing(jar, sheet, width, &pieces, false) } else { by_rotation(jar, sheet, width, &pieces) })
+}
+
 fn look_for(jar: &mut Jar, block: &str) -> Option<Look> {
+    if let Some(look) = entity_look(jar, block) {
+        return Some(look);
+    }
     // Liquids have no model: their still textures, tinted.
     match block {
         "water" | "bubble_column" => return jar.layer("block/water_still").map(|l| Look::Cube([FaceTex { layer: l, tint: tint_for("water") }; 6])),
@@ -518,7 +743,7 @@ pub fn load(names: &[String]) -> Option<BlockTextures> {
     if legacy {
         return None;
     }
-    let mut jar = Jar { zip: ZipArchive::new(File::open(path).ok()?).ok()?, models: HashMap::new(), layer_of: HashMap::new(), images: Vec::new() };
+    let mut jar = Jar { zip: ZipArchive::new(File::open(path).ok()?).ok()?, models: HashMap::new(), layer_of: HashMap::new(), images: Vec::new(), sheets: HashMap::new() };
     // Palette entries share blocks (one per state), so each blockstate is read once.
     let mut by_block: HashMap<String, Option<Arc<Look>>> = HashMap::new();
     let looks: Vec<Option<Arc<Look>>> = names
@@ -661,4 +886,168 @@ mod probe {
             }
         }
     }
+}
+
+/// How an item shows in an inventory, from its item model in the jar.
+pub enum ItemLook {
+    /// A block-like model drawn as the game's inventory draws it (tilted, lit from above).
+    Drawn(image::RgbaImage),
+    /// A flat sprite: its texture layers, bottom first (`item/redstone`).
+    Flat(Vec<String>),
+}
+
+fn item_jar() -> &'static std::sync::Mutex<Option<Jar>> {
+    static JAR: std::sync::OnceLock<std::sync::Mutex<Option<Jar>>> = std::sync::OnceLock::new();
+    JAR.get_or_init(|| {
+        let jar = crate::textures::newest_jar().filter(|(_, legacy)| !legacy).and_then(|(path, _)| {
+            Some(Jar { zip: ZipArchive::new(File::open(path).ok()?).ok()?, models: HashMap::new(), layer_of: HashMap::new(), images: Vec::new(), sheets: HashMap::new() })
+        });
+        std::sync::Mutex::new(jar)
+    })
+}
+
+/// The model an item id shows with: from `items/<id>.json` (1.21.4+), whose
+/// first plain model is the usual look, else `models/item/<id>.json`.
+fn item_model(jar: &mut Jar, id: &str) -> Option<String> {
+    fn first_model(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(o) => {
+                if let Some(Value::String(m)) = o.get("model") {
+                    return Some(m.clone());
+                }
+                // Chests, heads, banners: a special renderer over a base model.
+                if let Some(Value::String(b)) = o.get("base") {
+                    return Some(b.clone());
+                }
+                ["model", "fallback", "on_false", "on_true", "cases", "entries"].iter().find_map(|k| o.get(*k).and_then(first_model))
+            }
+            Value::Array(a) => a.iter().find_map(first_model),
+            _ => None,
+        }
+    }
+    if let Some(def) = jar.json(&format!("assets/minecraft/items/{id}.json")) {
+        return first_model(&def);
+    }
+    jar.model(&format!("item/{id}")).map(|_| format!("item/{id}"))
+}
+
+/// How the item `id` (a modern id such as `oak_fence`) looks in an inventory,
+/// drawn `size` px square. `None` when the jar has no model for it.
+pub fn item_look(id: &str, size: u32) -> Option<ItemLook> {
+    let mut guard = item_jar().lock().ok()?;
+    let jar = guard.as_mut()?;
+    // Chests, heads and banners are drawn by the game, not by a model: use
+    // the same pieces the 3D view draws them with.
+    if let Some(look) = entity_look(jar, id) {
+        let mut quads = Vec::new();
+        look.quads(&[("facing", "north"), ("type", "single"), ("rotation", "8")], &mut quads);
+        let quads: Vec<Quad> = quads.into_iter().cloned().collect();
+        let (rot, tr, sc) = if id.ends_with("_banner") {
+            ([0., 180., 0.], [0., -4., 0.], [0.45; 3])
+        } else if id.contains("skull") || id.ends_with("_head") {
+            ([30., 225., 0.], [0., 3., 0.], [1.1; 3])
+        } else {
+            ([30., 225., 0.], [0., 0., 0.], [0.625; 3])
+        };
+        return Some(ItemLook::Drawn(draw_quads(&quads, &jar.images, rot, tr, sc, size)));
+    }
+    let model = item_model(jar, id)?;
+    let (textures, elements) = resolve_model(jar, &model);
+    if elements.is_empty() {
+        let layers: Vec<String> = (0..4).map_while(|i| textures.get(&format!("layer{i}")).and_then(|t| deref(&textures, t))).collect();
+        return (!layers.is_empty()).then_some(ItemLook::Flat(layers));
+    }
+    // The inventory pose: the model's own `display.gui`, else a block's.
+    let mut gui: Option<Value> = None;
+    let mut next = Some(model.clone());
+    for _ in 0..12 {
+        let Some(name) = next.take() else { break };
+        let Some(m) = jar.model(&name) else { break };
+        if let Some(g) = m.get("display").and_then(|d| d.get("gui")) {
+            gui = Some(g.clone());
+            break;
+        }
+        next = m.get("parent").and_then(Value::as_str).map(str::to_string);
+    }
+    // Raw numbers here: `vec3` reads model coordinates (sixteenths).
+    let arr = |k: &str, d: [f32; 3]| gui.as_ref().and_then(|g| g.get(k)).and_then(vec3).map(|v| v.map(|x| x * 16.)).unwrap_or(d);
+    let rot = arr("rotation", [30., 225., 0.]);
+    let tr = arr("translation", [0., 0., 0.]);
+    let sc = arr("scale", [0.625, 0.625, 0.625]);
+    let quads = model_quads(jar, &model, 0., 0., id);
+    Some(ItemLook::Drawn(draw_quads(&quads, &jar.images, rot, tr, sc, size)))
+}
+
+/// Draws model quads in an inventory pose: rotated X·Y·Z (degrees), scaled,
+/// moved (1/16 block), seen straight on; lit brightest from above, the left
+/// side lighter than the right, as the game's inventory does.
+fn draw_quads(quads: &[Quad], images: &[image::RgbaImage], rot: [f32; 3], tr: [f32; 3], sc: [f32; 3], size: u32) -> image::RgbaImage {
+    let [rx, ry, rz] = rot.map(f32::to_radians);
+    let turn = |p: [f32; 3]| {
+        let (s, c) = rz.sin_cos();
+        let p = [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+        let (s, c) = ry.sin_cos();
+        let p = [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c];
+        let (s, c) = rx.sin_cos();
+        [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]
+    };
+    let n = size as f32;
+    let mut img = image::RgbaImage::new(size, size);
+    let mut depth = vec![f32::NEG_INFINITY; (size * size) as usize];
+    for q in quads {
+        let normal = turn(q.normal);
+        if normal[2] <= 1e-4 {
+            continue;
+        }
+        let shade = if normal[1] > 0.5 { 1.0 } else if normal[0] < 0. { 0.8 } else { 0.6 };
+        let screen: Vec<[f32; 3]> = q
+            .pos
+            .iter()
+            .map(|p| {
+                let c = [(p[0] - 0.5) * sc[0], (p[1] - 0.5) * sc[1], (p[2] - 0.5) * sc[2]];
+                let r = turn(c);
+                [(0.5 + r[0] + tr[0] / 16.) * n, (0.5 - r[1] - tr[1] / 16.) * n, r[2]]
+            })
+            .collect();
+        let Some(tex) = images.get(q.tex.layer as usize) else { continue };
+        let (tw, th) = (tex.width() as f32, tex.height() as f32);
+        for (a, b, c) in [(0, 1, 2), (0, 2, 3)] {
+            let (p0, p1, p2) = (screen[a], screen[b], screen[c]);
+            let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let x0 = p0[0].min(p1[0]).min(p2[0]).floor().max(0.) as u32;
+            let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as u32).min(size);
+            let y0 = p0[1].min(p1[1]).min(p2[1]).floor().max(0.) as u32;
+            let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as u32).min(size);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let w1 = ((px - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (py - p0[1])) / area;
+                    let w2 = ((p1[0] - p0[0]) * (py - p0[1]) - (px - p0[0]) * (p1[1] - p0[1])) / area;
+                    let w0 = 1. - w1 - w2;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        continue;
+                    }
+                    let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                    let i = (y * size + x) as usize;
+                    if z <= depth[i] {
+                        continue;
+                    }
+                    let (ua, ub, uc) = (q.uv[a], q.uv[b], q.uv[c]);
+                    let u = w0 * ua[0] + w1 * ub[0] + w2 * uc[0];
+                    let v = w0 * ua[1] + w1 * ub[1] + w2 * uc[1];
+                    let t = tex.get_pixel(((u * tw) as u32).min(tex.width() - 1), ((v * th) as u32).min(tex.height() - 1)).0;
+                    if t[3] < 128 {
+                        continue;
+                    }
+                    depth[i] = z;
+                    let k = |ch: usize| (t[ch] as f32 * q.tex.tint[ch] as f32 / 255. * shade) as u8;
+                    img.put_pixel(x, y, image::Rgba([k(0), k(1), k(2), 255]));
+                }
+            }
+        }
+    }
+    img
 }

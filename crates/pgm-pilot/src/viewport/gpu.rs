@@ -24,6 +24,8 @@ pub struct Uniforms {
     /// x: Y above which blocks are cut away; y: fog start; z: fog end; w: 1 for schematic.
     pub params: [f32; 4],
     pub fog_color: [f32; 4],
+    /// Clip space back to the world, for the sky's view directions.
+    pub inv_view_proj: [[f32; 4]; 4],
 }
 
 const SHADER: &str = r#"
@@ -32,8 +34,43 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     fog_color: vec4<f32>,
+    inv_view_proj: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
+
+// The sky: one triangle over the whole view, coloured by the direction each pixel looks.
+struct SkyOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    var o: SkyOut;
+    o.pos = vec4<f32>(xy, 1.0, 1.0);
+    o.ndc = xy;
+    return o;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    if (u.params.w > 0.5) {
+        return vec4<f32>(u.fog_color.rgb, 1.0);
+    }
+    let near = u.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+    let far = u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let dir = normalize(far.xyz / far.w - near.xyz / near.w);
+    // Minecraft's daytime sky: blue overhead, paler at the horizon, the void's darker blue below.
+    let zenith = vec3<f32>(0.471, 0.655, 1.0);
+    let horizon = u.fog_color.rgb;
+    let below = vec3<f32>(0.42, 0.55, 0.82);
+    var c = mix(horizon, zenith, smoothstep(0.0, 0.45, dir.y));
+    if (dir.y < 0.0) {
+        c = mix(horizon, below, smoothstep(0.0, 0.6, -dir.y));
+    }
+    return vec4<f32>(c, 1.0);
+}
 @group(0) @binding(1) var atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var samp: sampler;
 
@@ -167,6 +204,7 @@ struct Terrain {
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     max_layers: u32,
@@ -271,11 +309,33 @@ impl Gpu {
                 cache: None,
             })
         };
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let terrain_pipeline = pipeline("terrain", "fs_terrain", wgpu::PrimitiveTopology::TriangleList, false, true, true);
         let translucent_pipeline = pipeline("translucent", "fs_translucent", wgpu::PrimitiveTopology::TriangleList, true, false, true);
         let overlay_pipeline = pipeline("overlay", "fs_overlay", wgpu::PrimitiveTopology::TriangleList, true, false, false);
         let line_pipeline = pipeline("lines", "fs_overlay", wgpu::PrimitiveTopology::LineList, true, false, false);
-        Ok(Gpu { device, queue, terrain_pipeline, translucent_pipeline, max_layers, overlay_pipeline, line_pipeline, uniforms, bind_group, bind_layout: bgl, sampler, terrain: None, target: None, adapter_name })
+        Ok(Gpu { device, queue, sky_pipeline, terrain_pipeline, translucent_pipeline, max_layers, overlay_pipeline, line_pipeline, uniforms, bind_group, bind_layout: bgl, sampler, terrain: None, target: None, adapter_name })
     }
 
     /// Uses `atlas` for textured faces from now on.
@@ -369,6 +429,8 @@ impl Gpu {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
             if let Some(terrain) = &self.terrain {
                 if let Some(ib) = &terrain.indices {
                     pass.set_pipeline(&self.terrain_pipeline);

@@ -219,13 +219,14 @@ pub fn build_terrain(v: &Voxels, atlas: Option<BlockTextures>) -> TerrainMesh {
                 // Any other shape: the model's quads for this block's state.
                 let Some(look) = look else { continue };
                 let atlas = atlas.as_ref().expect("a look implies textures");
-                let inferred;
-                let props: Vec<(&str, &str)> = if stored[b as usize].is_empty() {
-                    inferred = infer_state(v, &solid, b, x, y, z);
-                    inferred.iter().map(|(k, v)| (*k, v.as_str())).collect()
-                } else {
-                    stored[b as usize].iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
-                };
+                // The stored state, filled out with what neighbours tell (1.8 worlds store little).
+                let mut props: Vec<(&str, &str)> = stored[b as usize].iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                let inferred = infer_state(v, &solid, b, x, y, z, &props);
+                for (k, val) in &inferred {
+                    if !props.iter().any(|(pk, _)| pk == k) {
+                        props.push((k, val.as_str()));
+                    }
+                }
                 quads.clear();
                 look.quads(&props, &mut quads);
                 for q in &quads {
@@ -268,7 +269,7 @@ fn dir_of(q: &Quad) -> Option<usize> {
 /// A block's state worked out from its neighbours, for 1.8 worlds (which
 /// don't store one): fence and pane connections, which wall a ladder or torch
 /// hangs on, slab halves, and the top half of doors and tall plants.
-fn infer_state(v: &Voxels, solid: &dyn Fn(u16) -> bool, b: u16, x: i32, y: i32, z: i32) -> Vec<(&'static str, String)> {
+fn infer_state(v: &Voxels, solid: &dyn Fn(u16) -> bool, b: u16, x: i32, y: i32, z: i32, known: &[(&str, &str)]) -> Vec<(&'static str, String)> {
     let name = v.names[b as usize].as_str();
     let n = block_of(name);
     let mut out: Vec<(&'static str, String)> = Vec::new();
@@ -312,7 +313,25 @@ fn infer_state(v: &Voxels, solid: &dyn Fn(u16) -> bool, b: u16, x: i32, y: i32, 
             }
         }
     }
-    if n == "vine" {
+    // Two chests side by side make a double chest; "left" has its other half clockwise of its facing.
+    if n.ends_with("chest") && n != "ender_chest" {
+        let facing = known.iter().find(|(k, _)| *k == "facing").map(|(_, f)| *f).unwrap_or("north");
+        let (dx, dz) = match facing {
+            "east" => (0, 1),
+            "south" => (-1, 0),
+            "west" => (0, -1),
+            _ => (1, 0),
+        };
+        let kind = if name_at(dx, 0, dz) == n {
+            "left"
+        } else if name_at(-dx, 0, -dz) == n {
+            "right"
+        } else {
+            "single"
+        };
+        out.push(("type", kind.into()));
+    }
+        if n == "vine" {
         for (side, dx, dz) in sides {
             out.push((side, solid_at(dx, 0, dz).to_string()));
         }
@@ -372,7 +391,7 @@ fn push_quad(out: &mut Vec<Vertex>, c: [Vec3; 4], color: [u8; 4]) {
     }
 }
 
-fn push_line(out: &mut Vec<Vertex>, a: Vec3, b: Vec3, color: [u8; 4]) {
+pub fn push_line(out: &mut Vec<Vertex>, a: Vec3, b: Vec3, color: [u8; 4]) {
     out.push(Vertex::flat(a.into(), color));
     out.push(Vertex::flat(b.into(), color));
 }

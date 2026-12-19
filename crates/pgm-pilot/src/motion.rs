@@ -76,7 +76,8 @@ pub fn popover_exit<E: IntoElement + Styled + 'static>(el: E, id: impl Into<Elem
 pub fn dropdown<E: IntoElement + Styled + 'static>(menu: E, id: impl Into<gpui::SharedString>, open: bool, below: f32) -> gpui::AnyElement {
     let id: gpui::SharedString = id.into();
     let body = if open { popover(menu, gpui::SharedString::from(format!("{id}-in"))).into_any_element() } else { popover_exit(menu, gpui::SharedString::from(format!("{id}-out"))).into_any_element() };
-    gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(8.)).child(gpui::div().pt(px(below)).child(body))).with_priority(1).into_any_element()
+    // The menu takes the pointer: a click on an item never reaches what lies beneath it.
+    gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(8.)).child(gpui::div().pt(px(below)).child(gpui::InteractiveElement::occlude(gpui::div()).child(body)))).with_priority(1).into_any_element()
 }
 
 /// A disclosure chevron that turns as its section opens or closes.
@@ -115,6 +116,7 @@ pub fn pulse_ring(id: impl Into<ElementId>, color: gpui::Hsla, base: f32) -> imp
 
 /// How far past a bound a dragged value shows, with resistance: the further
 /// past, the less it moves (rubber banding).
+#[allow(dead_code)]
 pub fn rubber_band(over: f32, dimension: f32) -> f32 {
     let c = 0.55;
     let sign = over.signum();
