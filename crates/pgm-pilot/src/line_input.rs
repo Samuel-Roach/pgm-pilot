@@ -13,7 +13,10 @@ use crate::editor::color;
 
 actions!(
     line_input,
-    [InputBackspace, InputDelete, InputLeft, InputRight, InputSelectLeft, InputSelectRight, InputHome, InputEnd, InputSelectAll, InputSubmit, InputCopy, InputCut, InputPaste]
+    [
+        InputBackspace, InputDelete, InputLeft, InputRight, InputSelectLeft, InputSelectRight, InputHome, InputEnd, InputSelectAll, InputSubmit, InputCopy, InputCut, InputPaste,
+        InputWordLeft, InputWordRight, InputSelectWordLeft, InputSelectWordRight, InputSelectHome, InputSelectEnd, InputDeleteWordLeft, InputDeleteToStart
+    ]
 );
 
 /// One line of text: line breaks (from a pasted paragraph, or a message
@@ -22,11 +25,25 @@ pub fn one_line(text: &str) -> String {
     if text.contains(['\n', '\r']) { text.replace("\r\n", " ").replace(['\n', '\r'], " ") } else { text.to_string() }
 }
 
+/// The start of the word before byte `at` in `s` (⌥←). Words are runs of
+/// letters and digits; spaces, hyphens and dots between them are skipped.
+fn prev_word(s: &str, at: usize) -> usize {
+    s.split_word_bound_indices().filter(|(i, w)| *i < at && w.chars().any(char::is_alphanumeric)).last().map_or(0, |(i, _)| i)
+}
+
+/// The end of the word after byte `at` in `s` (⌥→).
+fn next_word(s: &str, at: usize) -> usize {
+    s.split_word_bound_indices().map(|(i, w)| (i + w.len(), w)).find(|(e, w)| *e > at && w.chars().any(char::is_alphanumeric)).map_or(s.len(), |(e, _)| e)
+}
+
 pub struct LineInput {
     pub focus_handle: FocusHandle,
     pub content: String,
     pub placeholder: SharedString,
     selected: Range<usize>,
+    /// The cursor is at the start of the selection (it was made leftwards),
+    /// so Shift-arrows move the start and the end stays put.
+    reversed: bool,
     marked: Option<Range<usize>>,
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -62,6 +79,7 @@ impl LineInput {
             content: String::new(),
             placeholder: placeholder.to_string().into(),
             selected: 0..0,
+            reversed: false,
             marked: None,
             last_line: None,
             last_bounds: None,
@@ -83,6 +101,7 @@ impl LineInput {
         self.content = one_line(text);
         self.committed = self.content.clone();
         self.selected = 0..self.content.len();
+        self.reversed = false;
         self.marked = None;
         cx.notify();
     }
@@ -109,8 +128,7 @@ impl LineInput {
         } else {
             self.selected.start
         };
-        self.selected = at..at;
-        cx.notify();
+        self.move_to(at, cx);
     }
     fn right(&mut self, _: &InputRight, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = self.clamp(self.selected.clone());
@@ -120,8 +138,7 @@ impl LineInput {
         } else {
             self.selected.end
         };
-        self.selected = at..at;
-        cx.notify();
+        self.move_to(at, cx);
     }
     fn delete(&mut self, _: &InputDelete, w: &mut Window, cx: &mut Context<Self>) {
         self.selected = self.clamp(self.selected.clone());
@@ -132,26 +149,92 @@ impl LineInput {
         }
         self.replace_text_in_range(None, "", w, cx);
     }
-    /// Shift-arrows move the end of the selection the cursor is on.
-    fn select_left(&mut self, _: &InputSelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+    /// Where the cursor is: the end of the selection it was made towards.
+    fn cursor(&self) -> usize {
+        if self.reversed { self.selected.start } else { self.selected.end }
+    }
+    /// Moves the cursor end of the selection, keeping the other end put.
+    fn select_to(&mut self, at: usize, cx: &mut Context<Self>) {
         let r = self.clamp(self.selected.clone());
-        let prev = self.content[..r.start].grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
-        self.selected = prev..r.end;
+        let anchor = if self.reversed { r.end } else { r.start };
+        self.reversed = at < anchor;
+        self.selected = anchor.min(at)..anchor.max(at);
         cx.notify();
+    }
+    fn move_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.selected = at..at;
+        self.reversed = false;
+        cx.notify();
+    }
+    fn prev_char(&self, at: usize) -> usize {
+        self.content[..at].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
+    }
+    fn next_char(&self, at: usize) -> usize {
+        self.content[at..].grapheme_indices(true).nth(1).map_or(self.content.len(), |(i, _)| at + i)
+    }
+    /// The start of the word before `at`, as ⌥← goes. Hyphens and dots
+    /// split words, so `light-blue-room` is three.
+    fn prev_word(&self, at: usize) -> usize {
+        prev_word(&self.content, at)
+    }
+    /// The end of the word after `at`, as ⌥→ goes.
+    fn next_word(&self, at: usize) -> usize {
+        next_word(&self.content, at)
+    }
+    fn select_left(&mut self, _: &InputSelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.prev_char(self.clamp_at(self.cursor()));
+        self.select_to(at, cx);
     }
     fn select_right(&mut self, _: &InputSelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.next_char(self.clamp_at(self.cursor()));
+        self.select_to(at, cx);
+    }
+    fn word_left(&mut self, _: &InputWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         let r = self.clamp(self.selected.clone());
-        let next = self.content[r.end..].grapheme_indices(true).nth(1).map_or(self.content.len(), |(i, _)| r.end + i);
-        self.selected = r.start..next;
-        cx.notify();
+        let at = self.prev_word(r.start);
+        self.move_to(at, cx);
+    }
+    fn word_right(&mut self, _: &InputWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let r = self.clamp(self.selected.clone());
+        let at = self.next_word(r.end);
+        self.move_to(at, cx);
+    }
+    fn select_word_left(&mut self, _: &InputSelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.prev_word(self.clamp_at(self.cursor()));
+        self.select_to(at, cx);
+    }
+    fn select_word_right(&mut self, _: &InputSelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.next_word(self.clamp_at(self.cursor()));
+        self.select_to(at, cx);
+    }
+    fn select_home(&mut self, _: &InputSelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+    fn select_end(&mut self, _: &InputSelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+    fn delete_word_left(&mut self, _: &InputDeleteWordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = self.clamp(self.selected.clone());
+        if self.selected.is_empty() {
+            self.selected = self.prev_word(self.selected.start)..self.selected.end;
+        }
+        self.replace_text_in_range(None, "", w, cx);
+    }
+    fn delete_to_start(&mut self, _: &InputDeleteToStart, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = self.clamp(self.selected.clone());
+        if self.selected.is_empty() {
+            self.selected = 0..self.selected.end;
+        }
+        self.replace_text_in_range(None, "", w, cx);
+    }
+    fn clamp_at(&self, at: usize) -> usize {
+        self.clamp(at..at).start
     }
     fn home(&mut self, _: &InputHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected = 0..0;
-        cx.notify();
+        self.move_to(0, cx);
     }
     fn end(&mut self, _: &InputEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected = self.content.len()..self.content.len();
-        cx.notify();
+        self.move_to(self.content.len(), cx);
     }
     fn copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
         let r = self.clamp(self.selected.clone());
@@ -173,6 +256,8 @@ impl LineInput {
     }
     fn select_all(&mut self, _: &InputSelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = 0..self.content.len();
+        self.reversed = false;
+        self.reversed = false;
         cx.notify();
     }
     fn submit(&mut self, _: &InputSubmit, window: &mut Window, cx: &mut Context<Self>) {
@@ -216,6 +301,7 @@ impl LineInput {
     /// Selects all the text, to type over it.
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected = 0..self.content.len();
+        self.reversed = false;
         cx.notify();
     }
 
@@ -233,6 +319,7 @@ impl LineInput {
         if self.content != text {
             self.content = text;
             self.selected = self.content.len()..self.content.len();
+            self.reversed = false;
             self.marked = None;
             cx.notify();
         }
@@ -261,19 +348,23 @@ impl LineInput {
                     }
                 }
                 self.selected = a..b;
+                self.reversed = false;
                 self.drag_from = None;
             }
             n if n >= 3 => {
                 self.selected = 0..self.content.len();
+                self.reversed = false;
                 self.drag_from = None;
             }
             _ if e.modifiers.shift => {
-                let anchor = self.selected.start;
+                let anchor = if self.reversed { self.selected.end } else { self.selected.start };
+                self.reversed = i < anchor;
                 self.selected = anchor.min(i)..anchor.max(i);
                 self.drag_from = Some(anchor);
             }
             _ => {
                 self.selected = i..i;
+                self.reversed = false;
                 self.drag_from = Some(i);
             }
         }
@@ -288,6 +379,7 @@ impl LineInput {
         }
         if let Some(i) = self.index_at(e.position.x) {
             self.selected = from.min(i)..from.max(i);
+            self.reversed = i < from;
             cx.notify();
         }
     }
@@ -331,6 +423,7 @@ impl EntityInputHandler for LineInput {
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = self.clamp(self.from16(r.start)..self.from16(r.end));
+        self.reversed = false;
         cx.notify();
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -350,6 +443,7 @@ impl EntityInputHandler for LineInput {
         self.content.replace_range(range.clone(), &text);
         let c = range.start + text.len();
         self.selected = c..c;
+        self.reversed = false;
         self.marked = None;
         cx.notify();
     }
@@ -387,6 +481,7 @@ impl Render for LineInput {
                     // Refused: show what's saved again.
                     this.content = this.committed.clone();
                     this.selected = this.content.len()..this.content.len();
+                    this.reversed = false;
                     cx.notify();
                 }
             }));
@@ -404,6 +499,14 @@ impl Render for LineInput {
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_to_start))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -556,5 +659,29 @@ mod tests {
         assert_eq!(super::one_line("Capture\nthe flag"), "Capture the flag");
         assert_eq!(super::one_line("a\r\nb"), "a b");
         assert_eq!(super::one_line("\"quoted\""), "\"quoted\"");
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::{next_word, prev_word};
+
+    #[test]
+    fn words_split_on_hyphens_and_spaces() {
+        let s = "light-blue-wool room";
+        // From the end, ⌥← stops at each word's start.
+        assert_eq!(prev_word(s, s.len()), 16);
+        assert_eq!(prev_word(s, 16), 11);
+        assert_eq!(prev_word(s, 11), 6);
+        assert_eq!(prev_word(s, 6), 0);
+        assert_eq!(prev_word(s, 0), 0);
+        // From the start, ⌥→ stops at each word's end.
+        assert_eq!(next_word(s, 0), 5);
+        assert_eq!(next_word(s, 5), 10);
+        assert_eq!(next_word(s, 10), 15);
+        assert_eq!(next_word(s, 15), s.len());
+        assert_eq!(next_word(s, s.len()), s.len());
+        // From inside a word, to that word's ends.
+        assert_eq!((prev_word(s, 8), next_word(s, 8)), (6, 10));
     }
 }

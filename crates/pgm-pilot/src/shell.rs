@@ -27,12 +27,20 @@ pub struct Shell {
     tabs: Vec<Tab>,
     active: usize,
     next_id: usize,
+    /// A quit is underway and asking about unsaved maps; a second request waits on it.
+    quitting: bool,
 }
 
 impl Shell {
     /// One tab per world given (each opened straight away), or one empty tab.
     pub fn new(worlds: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Shell { tabs: Vec::new(), active: 0, next_id: 0 };
+        let mut this = Shell { tabs: Vec::new(), active: 0, next_id: 0, quitting: false };
+        // The window's close button quits the app, asking about unsaved maps first.
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.quit(window, cx));
+            false
+        });
         if worlds.is_empty() {
             this.push(None, window, cx);
         }
@@ -160,6 +168,51 @@ impl Shell {
         .detach();
     }
 
+    /// Quits the app. Each map with unsaved changes is shown in turn with
+    /// Save, Don't Save or Cancel; Cancel, or a save that fails, keeps the app open.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        let dirty: Vec<usize> = self.tabs.iter().filter(|t| t.ws.read(cx).is_dirty(cx)).map(|t| t.id).collect();
+        if dirty.is_empty() {
+            return cx.quit();
+        }
+        self.quitting = true;
+        cx.spawn_in(window, async move |this, cx| {
+            for id in dirty {
+                let asked = this.update_in(cx, |this, window, cx| {
+                    let i = this.tabs.iter().position(|t| t.id == id)?;
+                    let ws = this.tabs[i].ws.clone();
+                    if !ws.read(cx).is_dirty(cx) {
+                        return None;
+                    }
+                    this.activate(i, window, cx);
+                    let name = ws.read(cx).tab_title(cx);
+                    let answer = window.prompt(PromptLevel::Warning, &format!("Save changes to {name}?"), Some("If you don't save, your changes to map.xml are lost."), &["Save", "Don't Save", "Cancel"], cx);
+                    Some((ws, answer))
+                });
+                let Ok(Some((ws, answer))) = asked else { continue };
+                let keep_open = match answer.await.unwrap_or(2) {
+                    0 => this
+                        .update_in(cx, |_, window, cx| {
+                            ws.update(cx, |w, cx| w.save(&SaveMap, window, cx));
+                            ws.read(cx).is_dirty(cx)
+                        })
+                        .unwrap_or(true),
+                    1 => false,
+                    _ => true,
+                };
+                if keep_open {
+                    let _ = this.update(cx, |this, _| this.quitting = false);
+                    return;
+                }
+            }
+            let _ = this.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    }
+
     fn remove_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(i);
         if self.tabs.is_empty() {
@@ -283,6 +336,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(|this, _: &CloseWorld, w, cx| this.close_tab(this.tabs[this.active].id, w, cx)))
             .on_action(cx.listener(|this, _: &NewTab, w, cx| this.new_tab(w, cx)))
+            .on_action(cx.listener(|this, _: &crate::Quit, w, cx| this.quit(w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| this.activate((this.active + 1) % this.tabs.len(), w, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, w, cx| this.activate((this.active + this.tabs.len() - 1) % this.tabs.len(), w, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {

@@ -12,10 +12,21 @@ pub fn load() -> Vec<PathBuf> {
 }
 
 pub fn push(path: &Path) {
-    let Some(f) = file() else { return };
     let mut list = load();
     list.retain(|p| p != path);
     list.insert(0, path.to_path_buf());
+    save(&list);
+}
+
+/// Takes a world off the list. The world itself is left alone.
+pub fn remove(path: &Path) {
+    let mut list = load();
+    list.retain(|p| p != path);
+    save(&list);
+}
+
+fn save(list: &[PathBuf]) {
+    let Some(f) = file() else { return };
     if let Some(dir) = f.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

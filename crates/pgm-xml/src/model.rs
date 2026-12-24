@@ -291,15 +291,30 @@ const OBJECTIVE_CONTAINERS: &[&str] = &[
 /// `<apply>` attributes that keep players or blocks in or out.
 const PROTECTING: &[&str] = &["enter", "leave", "block", "block-place", "block-break", "block-place-against", "block-physics", "use"];
 
+/// Whether a region id names a team: `red-spawn`, `spawn-red` or `big-red-door`
+/// for `red-team`. A shade isn't the team: `light-blue-room` and `dark-red-door`
+/// don't name `blue-team` or `red-team`.
+fn id_names_team(id: &str, team: &str) -> bool {
+    if id == team {
+        return true;
+    }
+    let words: Vec<&str> = id.split('-').collect();
+    let short: Vec<&str> = team.trim_end_matches("-team").split('-').collect();
+    (0..words.len()).any(|i| words[i..].starts_with(&short) && !(i > 0 && matches!(words[i - 1], "light" | "dark")))
+}
+
+impl MapShape {
+    /// The team whose colour the shape is drawn in. Only spawns take their
+    /// team's colour; everything else shows its role.
+    pub fn colour_team(&self) -> Option<&str> {
+        if self.role == Role::Spawn { self.team.as_deref() } else { None }
+    }
+}
+
 pub fn shapes(doc: &Document) -> Vec<MapShape> {
     let index = FeatureIndex::build(doc);
     let teams: Vec<String> = index.definitions.iter().filter(|d| d.ns == Namespace::Team).map(|d| d.id.clone()).collect();
-    let team_from_id = |id: &str| {
-        teams.iter().find(|t| {
-            let short = t.trim_end_matches("-team");
-            id == t.as_str() || id.starts_with(&format!("{short}-")) || id.ends_with(&format!("-{short}")) || id.contains(&format!("-{short}-"))
-        })
-    };
+    let team_from_id = |id: &str| teams.iter().find(|t| id_names_team(id, t));
     let mut out = Vec::new();
     for el in doc.elements() {
         let Some(shape) = shape_of(doc, el) else { continue };

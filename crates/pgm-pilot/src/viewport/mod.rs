@@ -271,7 +271,7 @@ pub fn role_color(role: Role) -> [u8; 3] {
 }
 
 pub fn shape_color(s: &MapShape, team_colors: &HashMap<String, [u8; 3]>) -> [u8; 3] {
-    s.team.as_ref().and_then(|t| team_colors.get(t)).copied().unwrap_or_else(|| role_color(s.role))
+    s.colour_team().and_then(|t| team_colors.get(t)).copied().unwrap_or_else(|| role_color(s.role))
 }
 
 pub struct Viewport {

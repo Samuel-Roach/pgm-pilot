@@ -84,6 +84,16 @@ fn main() {
             KeyBinding::new("cmd-c", InputCopy, li),
             KeyBinding::new("cmd-x", InputCut, li),
             KeyBinding::new("cmd-v", InputPaste, li),
+            KeyBinding::new("alt-left", InputWordLeft, li),
+            KeyBinding::new("alt-right", InputWordRight, li),
+            KeyBinding::new("alt-shift-left", InputSelectWordLeft, li),
+            KeyBinding::new("alt-shift-right", InputSelectWordRight, li),
+            KeyBinding::new("cmd-shift-left", InputSelectHome, li),
+            KeyBinding::new("cmd-shift-right", InputSelectEnd, li),
+            KeyBinding::new("shift-home", InputSelectHome, li),
+            KeyBinding::new("shift-end", InputSelectEnd, li),
+            KeyBinding::new("alt-backspace", InputDeleteWordLeft, li),
+            KeyBinding::new("cmd-backspace", InputDeleteToStart, li),
             KeyBinding::new("cmd-o", OpenWorld, None),
             KeyBinding::new("cmd-s", SaveMap, None),
             KeyBinding::new("cmd-w", CloseWorld, None),
@@ -101,6 +111,7 @@ fn main() {
             KeyBinding::new("cmd-shift-z", Redo, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
+        // The window handles ⌘Q itself, to ask about unsaved maps; this catches it when no window has focus.
         cx.on_action(|_: &Quit, cx| cx.quit());
         // PGM_PILOT_SIZE=375x800 opens the window at another size, for checking layouts.
         let (w, h) = std::env::var("PGM_PILOT_SIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1500., 940.));

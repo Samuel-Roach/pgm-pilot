@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 use pgm_world::topdown::{pgm_copy, prune_copy};
 use pgm_xml::model;
 use pgm_xml::pgm::FeatureIndex;
@@ -119,6 +119,49 @@ impl Workspace {
             }))
     }
 
+    /// The export folder, shown as a path; clicking opens the system's save
+    /// dialog to browse to a place and name the folder.
+    fn export_dest_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let full = self.export_dest.display().to_string();
+        let shown = if full.is_empty() { "Choose a folder…".to_string() } else { full.replacen(&home, "~", 1) };
+        let tip: SharedString = full.into();
+        div()
+            .id("export-dest")
+            .h(px(theme::CONTROL_H))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(S2))
+            .rounded(px(theme::R))
+            .bg(color(theme::RAISED))
+            .cursor_pointer()
+            .hover(|s| s.bg(color(theme::RAISED_2)))
+            .active(|s| s.opacity(0.85))
+            .child(icon("folder-plain", 14.).text_color(color(theme::INK_2)))
+            .child(mono(shown).flex_1().min_w(px(0.)).text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
+            .child(div().flex_none().text_size(px(12.)).text_color(color(theme::INK_3)).child("Change…"))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
+            .on_click(cx.listener(|this, _, w, cx| this.choose_export_dest(w, cx)))
+    }
+
+    fn choose_export_dest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.export_dest.clone();
+        let dir = current.parent().filter(|d| d.is_dir()).map(Path::to_path_buf).or_else(|| self.project().and_then(|p| p.world.parent().map(Path::to_path_buf))).unwrap_or_default();
+        let name = current.file_name().map(|n| n.to_string_lossy().into_owned());
+        let path = cx.prompt_for_new_path(&dir, name.as_deref());
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = path.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.export_dest = path;
+                    this.message = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn choose_map_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose map image".into()) });
         cx.spawn_in(window, async move |this, cx| {
@@ -214,7 +257,7 @@ impl Workspace {
                     .child(png_panel),
             );
 
-        let dest = self.export_dest.read(cx).content.clone();
+        let dest = self.export_dest.display().to_string();
         let (has_png, has_entities) = self.project().map(|p| {
             let dim = pgm_world::find_region_dir(&p.world).and_then(|(_, r)| r.parent().map(Path::to_path_buf)).unwrap_or_else(|| p.world.clone());
             (p.world.join("map.png").is_file(), dim.join("entities").is_dir())
@@ -244,7 +287,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(S5))
-            .child(div().flex().flex_col().gap(px(6.)).child(theme::field_title("Export to")).child(self.export_dest.clone()))
+            .child(div().flex().flex_col().gap(px(6.)).child(theme::field_title("Export to")).child(self.export_dest_picker(cx)))
             .child(
                 div()
                     .flex()
@@ -300,7 +343,7 @@ impl Workspace {
         let world = project.world.clone();
         let keep = project.map.read(cx).keep.clone();
         let text = editor.read(cx).text().to_string();
-        let dest = PathBuf::from(self.export_dest.read(cx).content.trim());
+        let dest = self.export_dest.clone();
         let everything = self.export_everything;
         // The picture to write as map.png (the world's own is copied with the rest).
         let png: Option<Result<Vec<u8>, String>> = match &self.map_png {

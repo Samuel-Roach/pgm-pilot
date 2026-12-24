@@ -278,6 +278,20 @@ mod model_tests {
     }
 
     #[test]
+    fn only_spawns_take_their_team_colour() {
+        let doc = Document::parse("<map>\n<teams>\n<team id=\"blue-team\" color=\"blue\">Blue</team>\n</teams>\n<regions>\n<cuboid id=\"light-blue-wool-room\" min=\"0,0,0\" max=\"1,1,1\"/>\n<cuboid id=\"blue-wool-room\" min=\"0,0,0\" max=\"1,1,1\"/>\n<cuboid id=\"blue-spawn\" min=\"0,0,0\" max=\"1,1,1\"/>\n<apply region=\"light-blue-wool-room\" enter=\"only-blue\"/>\n<apply region=\"blue-wool-room\" enter=\"only-blue\"/>\n</regions>\n<spawns>\n<spawn team=\"blue-team\" region=\"blue-spawn\"/>\n</spawns>\n<wools>\n<wool team=\"blue-team\" color=\"light blue\" location=\"0,0,0\">\n<monument><block id=\"light-blue-monument\">0,0,0</block></monument>\n</wool>\n</wools>\n</map>");
+        let s = shapes(&doc);
+        let get = |id: &str| s.iter().find(|s| s.id.as_deref() == Some(id)).unwrap();
+        // A shade of a team's colour isn't the team.
+        assert_eq!(get("light-blue-wool-room").team, None);
+        assert_eq!(get("blue-wool-room").team.as_deref(), Some("blue-team"));
+        // Rooms and objectives show their role, even with a team; spawns show their team.
+        assert_eq!((get("blue-wool-room").role, get("blue-wool-room").colour_team()), (Role::Protection, None));
+        assert_eq!((get("light-blue-monument").role, get("light-blue-monument").colour_team()), (Role::Objective, None));
+        assert_eq!((get("blue-spawn").role, get("blue-spawn").colour_team()), (Role::Spawn, Some("blue-team")));
+    }
+
+    #[test]
     fn kit_applies_make_kit_areas() {
         let doc = Document::parse("<map>\n<regions>\n<cuboid id=\"a\" min=\"0,0,0\" max=\"1,1,1\"/>\n<cuboid id=\"b\" min=\"0,0,0\" max=\"1,1,1\"/>\n<apply kit=\"k\" region=\"a\"/>\n<apply kit=\"k\" enter=\"never\" region=\"b\"/>\n</regions>\n</map>");
         let s = shapes(&doc);

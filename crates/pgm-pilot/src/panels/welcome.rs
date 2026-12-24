@@ -31,11 +31,14 @@ impl Workspace {
 
         let recent = self.recent.iter().enumerate().map(|(i, p)| {
             let path = p.clone();
+            let forget = p.clone();
+            let row: SharedString = format!("recent-row-{i}").into();
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let shown = p.parent().map(|d| d.display().to_string().replacen(&home, "~", 1)).unwrap_or_default();
             motion::stagger(
                 div()
                     .id(("recent", i))
+                    .group(row.clone())
                     .flex()
                     .items_center()
                     .gap(px(S3))
@@ -46,7 +49,11 @@ impl Workspace {
                     .hover(|s| s.bg(color(theme::RAISED)))
                     .active(|s| s.opacity(0.8))
                     .child(icon("folder", 18.).text_color(color(theme::INK_3)))
-                    .child(div().flex().flex_col().min_w(px(0.)).child(div().font_weight(FontWeight::MEDIUM).child(name.replace('_', " "))).child(mono(shown).text_size(px(11.)).text_color(color(theme::INK_3)).overflow_hidden().whitespace_nowrap()))
+                    .child(div().flex_1().flex().flex_col().min_w(px(0.)).child(div().font_weight(FontWeight::MEDIUM).child(name.replace('_', " "))).child(mono(shown).text_size(px(11.)).text_color(color(theme::INK_3)).overflow_hidden().whitespace_nowrap()))
+                    .child(div().opacity(0.).group_hover(row, |s| s.opacity(1.)).child(theme::danger_icon_button(("forget-recent", i), "close").tooltip(|_, cx| cx.new(|_| Tooltip("Remove from Recent (the world isn't deleted)".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.forget_recent(&forget, cx);
+                    }))))
                     .on_click(cx.listener(move |this, _, _, cx| this.check(path.clone(), cx))),
                 SharedString::from(format!("recent-in-{i}")),
                 i,

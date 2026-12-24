@@ -125,7 +125,7 @@ impl MapView {
     }
 
     fn shape_color(&self, s: &MapShape) -> [u8; 3] {
-        s.team.as_ref().and_then(|t| self.team_colors.get(t)).copied().unwrap_or_else(|| role_color(s.role))
+        s.colour_team().and_then(|t| self.team_colors.get(t)).copied().unwrap_or_else(|| role_color(s.role))
     }
 
     /// Centres the view on a shape (keeps the zoom unless the shape would not fit).

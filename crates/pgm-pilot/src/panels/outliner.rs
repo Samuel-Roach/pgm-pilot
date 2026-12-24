@@ -746,7 +746,7 @@ impl Workspace {
     }
 }
 
-fn menu_item(id: impl Into<gpui::ElementId>, ic: &'static str, text: impl Into<SharedString>, danger: bool, on: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn menu_item(id: impl Into<gpui::ElementId>, ic: &'static str, text: impl Into<SharedString>, danger: bool, on: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
     let ink = if danger { theme::ERR } else { theme::INK };
     div()
         .id(id.into())
@@ -764,7 +764,7 @@ fn menu_item(id: impl Into<gpui::ElementId>, ic: &'static str, text: impl Into<S
         .on_click(on)
 }
 
-fn menu_divider() -> gpui::Div {
+pub(crate) fn menu_divider() -> gpui::Div {
     div().my(px(4.)).h(px(1.)).bg(color(theme::HAIRLINE))
 }
 

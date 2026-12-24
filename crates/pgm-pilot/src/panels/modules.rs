@@ -459,6 +459,63 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Shows a module's element in map.xml, opening the panel if it's shut.
+    pub fn reveal_module(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let offset = {
+            let doc = editor.read(cx).doc();
+            let Some(root) = doc.root_element() else { return };
+            let Some(el) = doc.child_elements(root).find(|&c| doc.name(c) == Some(tag)) else { return };
+            doc.node(el).range.start
+        };
+        if !self.xml_open {
+            self.xml_anim += 1;
+        }
+        self.xml_open = true;
+        self.reveal(offset, window, cx);
+    }
+
+    /// The module sidebar's right-click menu.
+    pub fn render_module_context(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (tag, at) = self.module_context.clone()?;
+        let close = |this: &mut Workspace| this.module_context = None;
+        let t = tag.clone();
+        let menu = menu()
+            .id("module-context")
+            .w(px(220.))
+            .child(crate::panels::outliner::menu_item("mc-open", "panel-right", "Open", false, cx.listener(move |this, _, _, cx| {
+                close(this);
+                this.meta_section = t.clone();
+                this.seq += 1;
+                cx.notify();
+            })))
+            .child({
+                let t = tag.clone();
+                crate::panels::outliner::menu_item("mc-xml", "code", "Show in map.xml", false, cx.listener(move |this, _, w, cx| {
+                    close(this);
+                    this.meta_section = t.clone();
+                    this.reveal_module(&t, w, cx);
+                }))
+            })
+            .child(crate::panels::outliner::menu_divider())
+            .child({
+                let t = tag.clone();
+                crate::panels::outliner::menu_item("mc-remove", "trash", "Remove module", true, cx.listener(move |this, _, _, cx| {
+                    close(this);
+                    this.remove_module(&t, cx);
+                }))
+            })
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.module_context = None;
+                cx.notify();
+            }));
+        Some(
+            gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(gpui::InteractiveElement::occlude(div()).child(motion::popover(menu, SharedString::from(format!("mc-in-{}", self.seq))))))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn remove_module_element(&mut self, path: &str, cx: &mut Context<Self>) {
         let p = path.to_string();
         self.edit_doc(cx, |doc| resolve(doc, &p).map(|el| regions::remove_element(doc, el)).into_iter().collect());
@@ -1014,16 +1071,17 @@ impl Workspace {
             .gap(px(theme::S2))
             .child(theme::h1(title))
             .child(div().id("about").child(icon("info", 16.).text_color(color(theme::INK_3))).tooltip(move |_, cx| cx.new(|_| Tooltip(about.clone())).into()))
-            .child(div().flex_1())
+            .child(div().flex_1());
+        if tag == "regions" {
+            head = head.child(theme::button("to-regions", "Draw in 3D").on_click(cx.listener(|this, _, w, cx| this.set_mode(Mode::Regions, w, cx))));
+        }
+        let head = head
             .child({
                 let tag = tag.to_string();
                 theme::danger_icon_button("remove-module", "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove this module from the map (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.remove_module(&tag, cx)))
             })
             // Room for the map.xml toggle in the corner.
             .child(div().w(px(36.)));
-        if tag == "regions" {
-            head = head.child(theme::button("to-regions", "Draw in 3D").on_click(cx.listener(|this, _, w, cx| this.set_mode(Mode::Regions, w, cx))));
-        }
         let mut col = div().flex().flex_col().gap(px(theme::S5)).child(head);
         if containers.is_empty() {
             return col.child(label("This module isn't in the map any more.")).into_any_element();

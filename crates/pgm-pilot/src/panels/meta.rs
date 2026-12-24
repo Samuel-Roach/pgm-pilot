@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, AnyElement, Context, SharedString, Window, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px};
 use pgm_xml::model;
 use pgm_xml::pgm::{self, FeatureIndex, Namespace};
 use pgm_xml::schema;
@@ -471,6 +471,19 @@ impl Workspace {
                     this.seq += 1;
                     cx.notify();
                 }));
+            // Modules (not Map info or Teams) have a right-click menu: open, show in map.xml, remove.
+            let item = if id != "info" && id != "teams" {
+                let tag = id.clone();
+                item.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.module_context = Some((tag.clone(), e.position));
+                    this.seq += 1;
+                    cx.notify();
+                }))
+                .tooltip(|_, cx| cx.new(|_| Tooltip("Right-click for more".into())).into())
+            } else {
+                item
+            };
             // The selected item's marker slides in from the left edge.
             let item = if on {
                 item.child(div().absolute().left(px(-S2)).top(px(8.)).h(px(14.)).w(px(2.)).rounded_full().bg(color(theme::ACCENT)).with_animation(SharedString::from(format!("mark-{id}")), Animation::new(Duration::from_millis(motion::ENTER_MS)).with_easing(motion::ease_out), |d, t| d.opacity(t).h(px(14. * t)).top(px(8. + 7. * (1. - t)))))
@@ -680,7 +693,7 @@ impl Workspace {
         if let Some(left) = left.filter(|_| nav_open) {
             root = root.child(motion::enter(div().absolute().top_0().left_0().h_full().shadow_lg().child(left).on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))), "nav-sheet", 0.));
         }
-        root.into_any_element()
+        root.children(self.render_module_context(cx)).into_any_element()
     }
 }
 

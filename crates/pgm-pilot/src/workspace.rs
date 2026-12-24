@@ -170,7 +170,8 @@ pub struct Workspace {
     /// The month the created-date calendar shows.
     pub date_month: (i32, u32),
     pub outline_filter: Entity<LineInput>,
-    pub export_dest: Entity<LineInput>,
+    /// The folder an export writes; picked with the system's save dialog.
+    pub export_dest: PathBuf,
     pub rename: Entity<LineInput>,
     pub rename_target: Option<(Namespace, String)>,
     pub show_suggestions: bool,
@@ -217,6 +218,8 @@ pub struct Workspace {
     pub region_context: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// A folder's right-click menu: its index and where it opened.
     pub folder_context: Option<(usize, gpui::Point<gpui::Pixels>)>,
+    /// The module sidebar's right-click menu: the module's tag and where it opened.
+    pub module_context: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// A region dropped on another, asking how to combine them: (dropped, target).
     pub combine_drop: Option<(Vec<String>, String)>,
     /// Regions picked with Ctrl/Cmd or Shift in the outliner, in order; empty for a single selection.
@@ -321,10 +324,9 @@ impl Workspace {
         let id_input = input("id", true, cx, |this, text, _, cx| this.rename_selected(text, cx));
         let author_input = input("Add by Minecraft username", false, cx, |this, text, _, cx| this.add_author(text, cx));
         let outline_filter = input("Filter regions, teams, kits…", false, cx, |_, _, _, cx| cx.notify());
-        let export_dest = input("Export folder", true, cx, |_, _, _, cx| cx.notify());
         let rename = input("new id", true, cx, |this, text, _, cx| this.do_rename(text, cx));
         // These run an action, so they wait for Enter rather than saving on blur.
-        for i in [&author_input, &outline_filter, &export_dest, &rename] {
+        for i in [&author_input, &outline_filter, &rename] {
             i.update(cx, |i, _| i.commit_on_blur = false);
         }
         // What each accepts; anything else shakes and isn't saved.
@@ -360,7 +362,7 @@ impl Workspace {
             people_order: Vec::new(),
             date_month: { let (y, m, _) = crate::dates::today(); (y, m) },
             outline_filter,
-            export_dest,
+            export_dest: PathBuf::new(),
             rename,
             rename_target: None,
             show_suggestions: false,
@@ -397,6 +399,7 @@ impl Workspace {
             view_saved: Default::default(),
             region_context: None,
             folder_context: None,
+            module_context: None,
             combine_drop: None,
             region_multi: Vec::new(),
             region_anchor: None,
@@ -442,6 +445,13 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Takes a world off the welcome screen's Recent list.
+    pub fn forget_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
+        recent::remove(path);
+        self.recent = recent::load();
+        cx.notify();
     }
 
     /// Shows what a folder holds before opening it.
@@ -529,7 +539,7 @@ impl Workspace {
         let xml_path = world.join("map.xml");
         let parent = world.parent().map(Path::to_path_buf).unwrap_or_default();
         let dest = parent.join(format!("{}-export", world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-        self.export_dest.update(cx, |i, cx| i.set_content(&dest.display().to_string(), cx));
+        self.export_dest = dest;
         self.prefs = crate::map_prefs::MapPrefs::load(&world);
         let centre = self.prefs.center.map(|c| format!("{}, {}", regions::format_num(c[0]), regions::format_num(c[1]))).unwrap_or_default();
         self.center_input.update(cx, |i, cx| i.set_content(&centre, cx));
