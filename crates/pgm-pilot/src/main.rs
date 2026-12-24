@@ -8,6 +8,7 @@ mod line_input;
 mod map_view;
 mod motion;
 mod mojang;
+mod ui_prefs;
 mod panels;
 mod recent;
 mod catalog;

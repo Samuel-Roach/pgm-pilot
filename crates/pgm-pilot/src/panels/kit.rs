@@ -354,7 +354,10 @@ impl Workspace {
                 .size(px(SLOT))
                 .rounded(px(R))
                 .bg(color(theme::RAISED))
-                .when(!selected, |d| d.hover(|s| s.bg(color(theme::RAISED_2))))
+                // Every slot is outlined, so the empty ones read as places to put things.
+                .border_1()
+                .border_color(color(theme::HAIRLINE_STRONG))
+                .when(!selected, |d| d.hover(|s| s.bg(color(theme::RAISED_2)).border_color(color(theme::INK_3))))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -433,24 +436,19 @@ impl Workspace {
             None => theme::label("Select a slot to choose its item. Drag items to move them.").into_any_element(),
         };
         let mut col = div().flex().flex_col().gap(px(theme::S5));
-        // On narrow windows the inventory scrolls sideways rather than squashing.
-        let grid = div().id(SharedString::from(format!("grid-scroll-{}", kit.path))).max_w_full().overflow_x_scroll().pb(px(theme::S1)).child(grid);
-        col = col.child(div().flex().flex_wrap().items_start().gap(px(theme::S6)).child(grid).child(div().flex_1().min_w(px(260.)).max_w(px(380.)).child(detail)));
-        // Effects and the rest, as ordinary rows (open, so effects can be edited at once).
-        let mut others = div().flex().flex_col().gap(px(theme::S1)).child(theme::h2("Effects & more"));
-        if rest.is_empty() {
-            others = others.child(theme::label("No potion effects, health or speed changes"));
-        }
-        for (n, &i) in rest.iter().enumerate() {
-            others = others.child(self.render_row(&kit.children[i], 1, true, ids, window, cx)).when(n + 1 < rest.len(), |d| d.child(theme::hairline()));
-        }
-        // Items go in the inventory above; everything else is added here.
+        // The inventory keeps its full size: the selected slot's details sit beside
+        // it, and only drop below on a window too narrow for both.
+        let grid = div().flex_none().child(grid);
+        col = col.child(div().flex().flex_wrap().items_start().gap(px(theme::S5)).child(grid).child(div().flex_1().min_w(px(240.)).child(detail)));
+        // Effects and the rest, as a ledger whose last row adds them; items go in the inventory above.
         const NOT_ITEMS: &[&str] = &["effect", "clear", "health", "saturation", "foodlevel", "walk-speed", "fly"];
         let have: Vec<&str> = kit.children.iter().map(|c| c.name.as_str()).collect();
         let addable: &'static [&'static str] = kit.addable;
         let names: Vec<&'static str> = addable.iter().copied().filter(|n| NOT_ITEMS.contains(n) && (*n == "effect" || !have.contains(n))).collect();
-        others = others.child(self.add_buttons_for(&kit.path, "kit", &names, cx));
-        col = col.child(others);
+        let rows: Vec<&super::modules::Row> = rest.iter().map(|&i| &kit.children[i]).collect();
+        let open_one = rows.len() == 1;
+        let ledger = self.render_ledger(kit, &rows, &names, 1, open_one, ids, window, cx);
+        col = col.child(div().flex().flex_col().gap(px(theme::S3)).child(theme::h2("Effects & more")).child(ledger));
         col.into_any_element()
     }
 
@@ -532,6 +530,19 @@ impl Workspace {
         let fallback = self.inherited_attr(path, attr, cx).map(|v| v.trim() == "true").unwrap_or_else(|| crate::panels::modules::bool_default(attr));
         let value = if on == fallback { "" } else if on { "true" } else { "false" };
         self.set_module_attr(path, attr, value, cx);
+    }
+
+    /// A switch for an element whose text is on/off (`<depletion>off</depletion>`):
+    /// the same switch as a true/false attribute, writing `on` or `off` (or the pair it uses).
+    pub fn text_switch(&self, path: &str, on: bool, values: (&'static str, &'static str), cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let key = format!("{path}@#text");
+        let flipped = self.flip.as_ref().filter(|(k, _, when)| *k == key && when.elapsed() < FLIP_FRESH).map(|(_, at, _)| *at);
+        let p = path.to_string();
+        switch(&key, on, flipped).on_click(cx.listener(move |this, _, _, cx| {
+            this.seq += 1;
+            this.flip = Some((format!("{p}@#text"), this.seq, std::time::Instant::now()));
+            this.set_module_text(&p, if on { values.1 } else { values.0 }, cx);
+        }))
     }
 
     /// A switch for a true/false attribute, wired to the document.
@@ -835,20 +846,38 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// "+ Property": a menu of the fields that aren't set yet.
+    /// The settings that aren't set yet, as dashed pills: the first few by name,
+    /// the rest under "More…".
     pub fn add_property_menu(&mut self, path: &str, unset: &[&'static schema::Field], cx: &mut Context<Self>) -> AnyElement {
+        const SHOWN: usize = 4;
         let unset: Vec<&'static schema::Field> = unset.iter().copied().filter(|f| !self.module_pending.contains(&format!("{path}@{}", f.name))).collect();
         if unset.is_empty() {
             return div().into_any_element();
+        }
+        // All of them when one more pill would do; else the first three and More.
+        let split = if unset.len() <= SHOWN { unset.len() } else { SHOWN - 1 };
+        let (front, rest) = unset.split_at(split);
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+        for f in front {
+            let mut pill = theme::add_pill(SharedString::from(format!("pill-{path}@{}", f.name)), format!("+ {}", theme::sentence(f.name)));
+            if !f.about.is_empty() {
+                let tip = SharedString::from(f.about);
+                pill = pill.tooltip(move |_, cx| cx.new(|_| crate::viewport::Tooltip(tip.clone())).into());
+            }
+            let k = format!("{path}@{}", f.name);
+            row = row.child(pill.on_click(cx.listener(move |this, _, _, cx| this.add_pending(&k, cx))));
+        }
+        if rest.is_empty() {
+            return row.into_any_element();
         }
         let key = format!("{path}+prop");
         let open = self.module_popup.as_deref() == Some(key.as_str());
         let exiting = !open && self.popup_exit.as_deref() == Some(key.as_str());
         let k = key.clone();
-        let trigger = theme::quiet_button(SharedString::from(format!("prop-{path}")), "plus", "Property").on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
+        let trigger = theme::add_pill(SharedString::from(format!("prop-{path}")), "More…").border_color(theme::alpha(theme::BG, 0.)).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
         let mut wrap = div().relative().flex().child(trigger);
         if open || exiting {
-            let menu = div()
+            let mut menu = div()
                 .w(px(300.))
                 .py(px(theme::S1))
                 .rounded(px(R))
@@ -857,29 +886,35 @@ impl Workspace {
                 .border_color(color(theme::HAIRLINE_STRONG))
                 .shadow_lg()
                 .flex()
-                .flex_col()
-                .children(unset.into_iter().map(|f| {
-                    let k = format!("{path}@{}", f.name);
-                    div()
-                        .id(SharedString::from(format!("prop-{k}")))
-                        .flex()
-                        .flex_col()
-                        .px(px(theme::S3))
-                        .py(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(theme::RAISED_2)))
-                        .child(div().child(theme::sentence(f.name)))
-                        .when(!f.about.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child(f.about)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.module_pending.insert(k.clone());
-                            this.module_popup = None;
-                            cx.notify();
-                        }))
-                }));
+                .flex_col();
+            for &f in rest {
+                let item = div()
+                    .id(SharedString::from(format!("prop-{path}@{}", f.name)))
+                    .flex()
+                    .flex_col()
+                    .px(px(theme::S3))
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(theme::RAISED_2)))
+                    .child(div().child(theme::sentence(f.name)))
+                    .when(!f.about.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child(f.about)))
+                    .on_click({
+                        let k = format!("{path}@{}", f.name);
+                        cx.listener(move |this, _, _, cx| this.add_pending(&k, cx))
+                    });
+                menu = menu.child(item);
+            }
             let menu = menu.when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
-            wrap = wrap.child(motion::dropdown(menu, format!("{key}-{}", self.seq), open, 32.));
+            wrap = wrap.child(motion::dropdown(menu, format!("{key}-{}", self.seq), open, 30.));
         }
-        wrap.into_any_element()
+        row.child(wrap).into_any_element()
+    }
+
+    /// Shows an unset field's control, ready to fill in.
+    fn add_pending(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.module_pending.insert(key.to_string());
+        self.module_popup = None;
+        cx.notify();
     }
 
     /// Opens or closes a popup; a closing one stays for its exit transition.
@@ -894,6 +929,8 @@ impl Workspace {
         } else {
             self.module_popup = Some(key.to_string());
             self.popup_exit = None;
+            // Each menu opens at its top.
+            self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
     }

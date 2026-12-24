@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <teams>
     <team id="red-team" color="dark red" max="12" max-overfill="16">Red</team>
     <team id="blue-team" color="blue" max="12" max-overfill="16">Blue</team>
@@ -26,46 +29,14 @@
     </kit>
 </kits>
 <spawns>
-    <spawn team="red-team" kit="spawn-kit" yaw="-90">
-        <regions>
-            <point>-50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="blue-team" kit="spawn-kit" yaw="90">
-        <regions>
-            <point>50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
 <filters>
     <team id="only-red">red-team</team>
     <team id="only-blue">blue-team</team>
 </filters>
 <regions>
-    <union id="spawns">
-        <cuboid id="red-spawn" min="-55,60,-5" max="-44,72,6"/>
-        <cuboid id="blue-spawn" min="45,60,-5" max="56,72,6"/>
-    </union>
-    <cylinder id="red-last-capture" base="-40.5,64,0.5" radius="4" height="4"/>
-    <cylinder id="red-second-capture" base="-20.5,64,0.5" radius="4" height="4"/>
-    <cylinder id="middle-capture" base="0.5,64,0.5" radius="4" height="4"/>
-    <cylinder id="blue-second-capture" base="20.5,64,0.5" radius="4" height="4"/>
-    <cylinder id="blue-last-capture" base="40.5,64,0.5" radius="4" height="4"/>
-    <apply enter="only-red" region="red-spawn" message="You may not enter the enemy spawn!"/>
-    <apply enter="only-blue" region="blue-spawn" message="You may not enter the enemy spawn!"/>
-    <apply block="never" region="spawns" message="You may not modify spawns!"/>
 </regions>
 <control-points capture-time="15s" neutral-state="true" permanent="false" required="true">
-    <control-point id="red-last" name="Red Last" capture="red-last-capture"/>
-    <control-point id="red-second" name="Red Second" capture="red-second-capture"/>
-    <control-point id="middle" name="Middle" capture="middle-capture"/>
-    <control-point id="blue-second" name="Blue Second" capture="blue-second-capture"/>
-    <control-point id="blue-last" name="Blue Last" capture="blue-last-capture"/>
 </control-points>
 <time>20m</time>
 <hunger>

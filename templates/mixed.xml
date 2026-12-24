@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <teams>
     <team id="red-team" color="dark red" max="12" max-overfill="16">Red</team>
     <team id="blue-team" color="blue" max="12" max-overfill="16">Blue</team>
@@ -30,58 +33,16 @@
     </kit>
 </kits>
 <spawns>
-    <spawn team="red-team" kit="spawn-kit" yaw="-90">
-        <regions>
-            <point>-50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="blue-team" kit="spawn-kit" yaw="90">
-        <regions>
-            <point>50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
 <filters>
     <team id="only-red">red-team</team>
     <team id="only-blue">blue-team</team>
 </filters>
 <regions>
-    <union id="spawns">
-        <cuboid id="red-spawn" min="-55,60,-5" max="-44,72,6"/>
-        <cuboid id="blue-spawn" min="45,60,-5" max="56,72,6"/>
-    </union>
-    <apply enter="only-red" region="red-spawn" message="You may not enter the enemy spawn!"/>
-    <apply enter="only-blue" region="blue-spawn" message="You may not enter the enemy spawn!"/>
-    <apply block="never" region="spawns" message="You may not modify spawns!"/>
 </regions>
 <wools>
-    <wool team="red-team" color="lime" location="80.5,64,0.5">
-        <monument>
-            <block>-25,64,10</block>
-        </monument>
-    </wool>
-    <wool team="blue-team" color="orange" location="-80.5,64,0.5">
-        <monument>
-            <block>25,64,10</block>
-        </monument>
-    </wool>
 </wools>
 <destroyables materials="obsidian" repairable="false">
-    <destroyable id="red-monument" name="Red Monument" owner="red-team">
-        <region>
-            <cuboid min="-100,64,-2" max="-98,67,1"/>
-        </region>
-    </destroyable>
-    <destroyable id="blue-monument" name="Blue Monument" owner="blue-team">
-        <region>
-            <cuboid min="100,64,-2" max="102,67,1"/>
-        </region>
-    </destroyable>
 </destroyables>
 <hunger>
     <depletion>off</depletion>

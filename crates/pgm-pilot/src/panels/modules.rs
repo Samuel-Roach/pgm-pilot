@@ -123,7 +123,7 @@ pub fn modules_in(doc: &Document) -> Vec<ModuleEntry> {
         if schema::HEADER_TAGS.contains(&tag.as_str()) || tag == "teams" || tag == "include" {
             continue;
         }
-        let n = doc.child_elements(c).count().max(1);
+        let n = doc.child_elements(c).count();
         match out.iter_mut().find(|m| m.tag == tag) {
             Some(m) => m.count += n,
             None => out.push(ModuleEntry { label: schema::module(&tag).map(|m| m.label.to_string()).unwrap_or_else(|| tag.clone()), tag, count: n }),
@@ -139,13 +139,130 @@ fn team_color(doc: &Document, team: &str) -> Option<[u8; 3]> {
         .map(|c| model::chat_color(&c))
 }
 
+/// What an unnamed element holds, in a few words: "golden apple × 1, arrow × 8".
+fn contents(doc: &Document, el: NodeId) -> Option<String> {
+    let parts: Vec<String> = doc
+        .child_elements(el)
+        .filter_map(|c| {
+            let thing = doc.attr_value(c, "material").map(|v| v.into_owned()).or_else(|| doc.simple_text(c).map(|t| t.trim().to_string())).or_else(|| doc.attr_value(c, "id").map(|v| v.into_owned()))?;
+            let thing = thing.replace('_', " ");
+            if thing.trim().is_empty() {
+                return None;
+            }
+            Some(match doc.attr_value(c, "amount") {
+                Some(n) if !n.trim().is_empty() => format!("{} × {}", thing.trim(), n.trim()),
+                _ => thing.trim().to_string(),
+            })
+        })
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 | 2 => Some(parts.join(", ")),
+        n => Some(format!("{}, {} +{}", parts[0], parts[1], n - 2)),
+    }
+}
+
+/// A team's display name (its `<team>` text), or its id.
+fn team_name(doc: &Document, team: &str) -> String {
+    doc.elements()
+        .find(|&e| doc.name(e) == Some("team") && doc.attr_value(e, "id").as_deref() == Some(team))
+        .and_then(|e| doc.simple_text(e))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| team.to_string())
+}
+
+/// The two values of a choice that is really on or off (`on`/`off`, `true`/`false`,
+/// `yes`/`no`), as (on, off): shown as a switch rather than a menu.
+pub(crate) fn toggle_values(kind: Kind) -> Option<(&'static str, &'static str)> {
+    let Kind::Choice(c) = kind else { return None };
+    if c.len() != 2 {
+        return None;
+    }
+    [("on", "off"), ("true", "false"), ("yes", "no")].into_iter().find(|(a, b)| c.contains(a) && c.contains(b))
+}
+
 /// An element that only holds a value, shown as a field rather than an openable row.
 fn is_inline(row: &Row) -> bool {
     row.attrs.is_empty()
         && row.children.is_empty()
         && row.addable.is_empty()
         && row.unset.is_empty()
-        && row.text.as_ref().is_some_and(|(_, k)| !matches!(k, Kind::Choice(_) | Kind::Bool))
+        && row.text.as_ref().is_some_and(|(_, k)| toggle_values(*k).is_some() || !matches!(k, Kind::Choice(_) | Kind::Bool))
+}
+
+/// A column in a ledger: an attribute its entries set (or take from the shared settings).
+pub(crate) struct Col {
+    pub attr: String,
+    pub label: SharedString,
+}
+
+/// The columns for a ledger: the attributes its entries set most, at most three,
+/// in the schema's order. What a row's title or colour already says is left out.
+pub(crate) fn columns(parent: &Row, children: &[&Row]) -> Vec<Col> {
+    let rows: Vec<&&Row> = children.iter().filter(|c| !is_inline(c)).collect();
+    if rows.is_empty() {
+        return vec![];
+    }
+    let mut counts: Vec<(String, usize, usize)> = Vec::new();
+    let mut note = |name: &str, order: usize| match counts.iter_mut().find(|(n, ..)| n == name) {
+        Some(c) => c.1 += 1,
+        None => counts.push((name.to_string(), 1, order)),
+    };
+    for r in &rows {
+        let fields: &[Field] = schema::element(Some(&parent.name), &r.name).map(|e| e.fields).unwrap_or(&[]);
+        for (n, _) in &r.attrs {
+            if matches!(n.as_str(), "id" | "name") || title_attr(r) == Some(n.as_str()) || (r.swatch.is_some() && matches!(n.as_str(), "team" | "owner") && title_attr(r) != Some("color")) {
+                continue;
+            }
+            note(n, fields.iter().position(|f| f.name == n).unwrap_or(99));
+        }
+        // A shared setting each entry takes shows as a column too.
+        for (n, _) in &parent.attrs {
+            if fields.iter().any(|f| f.name == n) && !r.attrs.iter().any(|(a, _)| a == n) {
+                note(n, fields.iter().position(|f| f.name == n).unwrap_or(99));
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    counts.truncate(3);
+    counts.sort_by_key(|c| c.2);
+    counts.into_iter().map(|(attr, ..)| Col { label: theme::sentence(&attr).into(), attr }).collect()
+}
+
+/// The attribute a row's title comes from, if any.
+fn title_attr(r: &Row) -> Option<&'static str> {
+    let has = |k: &str| r.attrs.iter().any(|(n, v)| n == k && !v.trim().is_empty());
+    if r.name == "wool" && has("color") {
+        Some("color")
+    } else if has("id") {
+        Some("id")
+    } else if has("name") {
+        Some("name")
+    } else if has("team") {
+        Some("team")
+    } else if has("owner") {
+        Some("owner")
+    } else {
+        None
+    }
+}
+
+/// A value as a ledger cell shows it.
+fn cell_text(v: &str) -> String {
+    match v {
+        "true" => "yes".into(),
+        "false" => "no".into(),
+        _ => v.replace('_', " "),
+    }
+}
+
+/// "spawn" for `<spawns>`: what each entry of a module is called, for "Every spawn".
+pub(crate) fn every_noun(tag: &str) -> String {
+    let label = schema::module(tag).map(|m| m.label.to_string()).unwrap_or_else(|| tag.replace('-', " "));
+    let l = label.to_lowercase();
+    let one = if let Some(s) = l.strip_suffix("sses") { format!("{s}ss") } else if let Some(s) = l.strip_suffix("ies") { format!("{s}y") } else if let Some(s) = l.strip_suffix('s') { s.to_string() } else { l.clone() };
+    one
 }
 
 fn summary(doc: &Document, el: NodeId, kind: &str) -> String {
@@ -213,7 +330,18 @@ pub fn build_row(doc: &Document, el: NodeId, lines: &pgm_xml::syntax::LineIndex)
             .or_else(|| doc.attr_value(el, "name"))
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| kind_label.clone())
+            // An unnamed entry for one team (a spawn) goes by the team's name.
+            .or_else(|| doc.attr_value(el, "team").or_else(|| doc.attr_value(el, "owner")).map(|t| team_name(doc, t.trim())))
+            // Else by what it holds ("golden apple × 1"), so a list of them doesn't
+            // read "Kill reward, Kill reward…"; else numbered.
+            .or_else(|| contents(doc, el))
+            .unwrap_or_else(|| {
+                let same = doc.node(el).parent.map(|p| doc.child_elements(p).filter(|&c| doc.name(c) == Some(name.as_str())).collect::<Vec<_>>()).unwrap_or_default();
+                match same.iter().position(|&c| c == el) {
+                    Some(i) if same.len() > 1 => format!("{kind_label} {}", i + 1),
+                    _ => kind_label.clone(),
+                }
+            })
         },
         summary: summary(doc, el, &kind_label),
         offset,
@@ -486,6 +614,7 @@ impl Workspace {
             .child(crate::panels::outliner::menu_item("mc-open", "panel-right", "Open", false, cx.listener(move |this, _, _, cx| {
                 close(this);
                 this.meta_section = t.clone();
+                this.scroll_hold = None;
                 this.seq += 1;
                 cx.notify();
             })))
@@ -494,6 +623,7 @@ impl Workspace {
                 crate::panels::outliner::menu_item("mc-xml", "code", "Show in map.xml", false, cx.listener(move |this, _, w, cx| {
                     close(this);
                     this.meta_section = t.clone();
+                this.scroll_hold = None;
                     this.reveal_module(&t, w, cx);
                 }))
             })
@@ -516,6 +646,33 @@ impl Workspace {
         )
     }
 
+    /// The ⋯ menu on a module page: show it in map.xml, or remove the module.
+    fn module_more_menu(&self, tag: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let key = "module-more".to_string();
+        let open = self.module_popup.as_deref() == Some(key.as_str());
+        let exiting = !open && self.popup_exit.as_deref() == Some(key.as_str());
+        let k = key.clone();
+        let trigger = theme::icon_button("module-more", "m-more").tooltip(|_, cx| cx.new(|_| Tooltip("More".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
+        let mut wrap = div().relative().flex().flex_none().child(trigger);
+        if open || exiting {
+            let (t1, t2) = (tag.to_string(), tag.to_string());
+            let list = menu()
+                .w(px(220.))
+                .child(crate::panels::outliner::menu_item("mm-xml", "code", "Show in map.xml", false, cx.listener(move |this, _, w, cx| {
+                    this.close_popup(cx);
+                    this.reveal_module(&t1, w, cx);
+                })))
+                .child(crate::panels::outliner::menu_divider())
+                .child(crate::panels::outliner::menu_item("mm-remove", "trash", "Remove module", true, cx.listener(move |this, _, _, cx| {
+                    this.close_popup(cx);
+                    this.remove_module(&t2, cx);
+                })))
+                .when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
+            wrap = wrap.child(motion::dropdown(list, format!("{key}-{}", self.seq), open, 32.));
+        }
+        wrap
+    }
+
     pub(crate) fn remove_module_element(&mut self, path: &str, cx: &mut Context<Self>) {
         let p = path.to_string();
         self.edit_doc(cx, |doc| resolve(doc, &p).map(|el| regions::remove_element(doc, el)).into_iter().collect());
@@ -531,7 +688,14 @@ impl Workspace {
         let current: Vec<String> = value.unwrap_or("").split(|c: char| c == ',' || c.is_ascii_whitespace()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let open = self.module_popup.as_deref() == Some(key);
         let exiting = !open && self.popup_exit.as_deref() == Some(key);
-        let shown: SharedString = if current.is_empty() { kind_hint(kind).to_string().into() } else { current.join(", ").into() };
+        let inherited = if current.is_empty() && !attr.starts_with('#') { self.inherited_from(path, attr, cx) } else { None };
+        // Dashed and muted when nothing is set here: inherited, or empty.
+        let unset_here = current.is_empty();
+        let shown: SharedString = match (&inherited, current.is_empty()) {
+            (Some((v, from)), true) => format!("{v} · {from}").into(),
+            (None, true) => kind_hint(kind).to_string().into(),
+            _ => current.join(", ").into(),
+        };
         let k = key.to_string();
         let trigger = div()
             .id(SharedString::from(format!("pick-{key}")))
@@ -541,9 +705,8 @@ impl Workspace {
             .h(px(theme::CONTROL_H))
             .px(px(10.))
             .rounded(px(theme::R))
-            .bg(color(theme::RAISED))
-            .when(open, |d| d.bg(color(theme::RAISED_2)))
-            .hover(|s| s.bg(color(theme::RAISED_2)))
+            .when(!unset_here, |d| d.bg(color(theme::RAISED)).border_1().border_color(color(theme::HAIRLINE_STRONG)).when(open, |d| d.bg(color(theme::RAISED_2))).hover(|s| s.bg(color(theme::RAISED_2)).border_color(color(theme::INK_3))))
+            .when(unset_here, |d| d.border_1().border_dashed().border_color(color(if open { theme::INK_3 } else { theme::DASH })).hover(|s| s.border_color(color(theme::INK_3))))
             .cursor_pointer()
             .when_some(value.and_then(|v| swatch_of(kind, v)), |d, c| d.child(theme::swatch(rgb3(c, 1.))))
             .child(
@@ -607,7 +770,7 @@ impl Workspace {
                     .max_h(px(280.))
                     .when(empty, |d| d.child(div().px(px(theme::S3)).py(px(6.)).text_color(color(theme::INK_3)).child(format!("No {} in this map yet", kind_hint(kind)))))
                     .child(
-                        div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().overflow_y_scroll().children(opts.into_iter().enumerate().map(|(i, o)| {
+                        div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().overflow_y_scroll().track_scroll(&self.menu_scroll).children(opts.into_iter().enumerate().map(|(i, o)| {
                             let on = current.contains(&o);
                             let head = heads[i].clone();
                             let (p, a, cur, o2) = (path.to_string(), attr.to_string(), current.clone(), o.clone());
@@ -646,12 +809,27 @@ impl Workspace {
         wrap.into_any_element()
     }
 
+    /// The tag of the element at `path`.
+    fn element_name(&self, path: &str, cx: &Context<Self>) -> Option<String> {
+        let editor = self.editor()?;
+        let doc = editor.read(cx).doc();
+        resolve(doc, path).and_then(|el| doc.name(el)).map(str::to_string)
+    }
+
     /// The value an element would take for `attr` from the elements around it.
     pub(crate) fn inherited_attr(&self, path: &str, attr: &str, cx: &Context<Self>) -> Option<String> {
+        self.inherited_from(path, attr, cx).map(|(v, _)| v)
+    }
+
+    /// The inherited value and where it comes from: "from every spawn".
+    pub(crate) fn inherited_from(&self, path: &str, attr: &str, cx: &Context<Self>) -> Option<(String, String)> {
         let editor = self.editor()?;
         let doc = editor.read(cx).doc();
         let el = resolve(doc, path)?;
-        doc.ancestors(el).find_map(|a| doc.attr_value(a, attr).map(|v| v.into_owned()))
+        doc.ancestors(el).find_map(|a| {
+            let v = doc.attr_value(a, attr)?.into_owned();
+            Some((v, format!("from every {}", every_noun(doc.name(a).unwrap_or("")))))
+        })
     }
 
     /// Sets an attribute, or the element's text when `attr` is `#text`.
@@ -695,15 +873,15 @@ impl Workspace {
             (_, Some(opts)) if wool_teams_now.is_some() => self.render_picker(&key, &p, "#wool-teams", Kind::Refs(Namespace::Team), wool_teams_now.as_deref(), opts, cx),
             // Unset switches show what the element gets: a parent's setting (PGM passes those down), else PGM's default.
             (Kind::Bool, _) => {
-                let inherited = if value.is_none() { self.inherited_attr(&p, &a, cx) } else { None };
-                let on = value.or(inherited.as_deref()).map_or(bool_default(field_name), |v| v.trim() == "true");
+                let inherited = if value.is_none() { self.inherited_from(&p, &a, cx) } else { None };
+                let on = value.or(inherited.as_ref().map(|(v, _)| v.as_str())).map_or(bool_default(field_name), |v| v.trim() == "true");
                 let switch = self.attr_switch(&p, &a, on, cx);
                 match inherited {
-                    Some(_) => div()
+                    Some((_, from)) => div()
                         .id(SharedString::from(format!("inh-{key}")))
                         .opacity(0.6)
                         .child(switch)
-                        .tooltip(|_, cx| cx.new(|_| Tooltip("Set for all of them above · flip to set it for this one".into())).into())
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(format!("Set {from} · flip it to set it here").into())).into())
                         .into_any_element(),
                     None => switch.into_any_element(),
                 }
@@ -719,6 +897,8 @@ impl Workspace {
                 .gap(px(2.))
                 .rounded(px(theme::R))
                 .bg(color(theme::RAISED))
+                .border_1()
+                .border_color(color(theme::HAIRLINE_STRONG))
                 .children(c.iter().map(|&o| {
                     let (p, a) = (p.clone(), a.clone());
                     chip(SharedString::from(format!("{key}={o}")), o, value.map(str::trim) == Some(o)).on_click(cx.listener(move |this, _, _, cx| this.set_module_attr(&p, &a, o, cx)))
@@ -736,6 +916,7 @@ impl Workspace {
         let removable = value.is_some();
         // An unset switch has nothing to remove or cancel: it's just at its default.
         let bare_switch = value.is_none() && kind == Kind::Bool && !self.module_pending.contains(&key);
+        let always_shown = value.is_none() && !self.module_pending.contains(&key) && self.element_name(path, cx).is_some_and(|n| schema::shown_unset(&n, field_name));
         let k2 = key.clone();
         let remove = theme::danger_icon_button(SharedString::from(format!("rm-{key}")), if removable { "trash" } else { "close" })
             .tooltip(move |_, cx| cx.new(|_| Tooltip(if removable { "Remove this setting".into() } else { "Cancel".into() })).into())
@@ -751,9 +932,12 @@ impl Workspace {
         let pulse = self.pulse.as_deref() == Some(key.as_str());
         // Every control keeps its action right beside it: remove when set (or
         // cancel while being added); an unset switch says what it falls back to.
-        let action: AnyElement = if bare_switch {
-            let from_parent = self.inherited_attr(&p, &a, cx).is_some();
-            div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).text_size(px(12.)).text_color(color(theme::INK_3)).child(if from_parent { "from all" } else { "default" }).into_any_element()
+        let action: AnyElement = if always_shown {
+            // Nothing to remove yet; the slot keeps the control as wide as its neighbours.
+            div().size(px(28.)).flex_none().into_any_element()
+        } else if bare_switch {
+            let note = self.inherited_from(&p, &a, cx).map(|(_, from)| from).unwrap_or_else(|| "default".into());
+            div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).text_size(px(12.)).text_color(color(theme::INK_3)).child(note).into_any_element()
         } else {
             div().opacity(if removable { 0. } else { 1. }).group_hover(group.clone(), |s| s.opacity(1.)).child(remove).into_any_element()
         };
@@ -788,7 +972,7 @@ impl Workspace {
             let g = group_of(f.name, f.kind);
             match row.attrs.iter().find(|(n, _)| n == f.name) {
                 Some((name, value)) => groups[g].push(self.render_field(&row.path, name, Some(value), Some(f), ids, window, cx)),
-                None if f.kind == Kind::Bool || self.module_pending.contains(&format!("{}@{}", row.path, f.name)) => {
+                None if f.kind == Kind::Bool || schema::shown_unset(&row.name, f.name) || self.module_pending.contains(&format!("{}@{}", row.path, f.name)) => {
                     groups[g].push(self.render_field(&row.path, f.name, None, Some(f), ids, window, cx));
                 }
                 None => {}
@@ -805,6 +989,10 @@ impl Workspace {
             let p = row.path.clone();
             let compact = crate::validate::is_compact(*kind, "");
             let widget: AnyElement = match options(*kind, ids) {
+                _ if toggle_values(*kind).is_some() => {
+                    let vals = toggle_values(*kind).unwrap_or(("on", "off"));
+                    div().flex().child(self.text_switch(&row.path, text.trim() == vals.0, vals, cx)).into_any_element()
+                }
                 Some(opts) => self.render_picker(&key, &row.path, "#text", *kind, Some(text), opts, cx),
                 None if *kind == Kind::Material => {
                     let p = p.clone();
@@ -823,60 +1011,295 @@ impl Workspace {
         for g in groups.into_iter().filter(|g| !g.is_empty()) {
             body = body.child(div().flex().flex_col().children(g));
         }
-        let unset: Vec<&'static Field> = row.unset.iter().copied().filter(|f| f.kind != Kind::Bool).collect();
-        body.child(self.add_property_menu(&row.path, &unset, cx))
+        let unset: Vec<&'static Field> = row.unset.iter().copied().filter(|f| f.kind != Kind::Bool && !schema::shown_unset(&row.name, f.name)).collect();
+        // The pills sit in the value column, under the group they join.
+        let label_w = (self.field_label_w - self.field_indent).max(72.);
+        body.child(div().pl(px(label_w + theme::S3)).child(self.add_property_menu(&row.path, &unset, cx)))
     }
 
-    pub(crate) fn render_row(&mut self, row: &Row, depth: usize, default_open: bool, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // An element that only holds a value (`<material>iron sword</material>`) is
-        // edited in place: no chevron, nothing to open.
-        if let Some((text, kind)) = row.text.as_ref().filter(|_| is_inline(row)) {
-            {
-                let key = format!("{}#text", row.path);
-                let (p, p2) = (row.path.clone(), row.path.clone());
-                let options = options(*kind, ids);
-                let widget: AnyElement = match options {
-                    Some(opts) => self.render_picker(&key, &p, "#text", *kind, Some(text.as_str()), opts, cx),
-                    None if *kind == Kind::Material => {
-                        let p = p.clone();
-                        self.material_field(key.clone(), text, window, cx, move |this, m, cx| this.set_module_text(&p, &m, cx))
-                    }
-                    None => self.module_input(key.clone(), text, !matches!(kind, Kind::Text | Kind::Material), kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx)).into_any_element(),
-                };
-                let group = SharedString::from(format!("inline-{key}"));
-                return div()
-                    .id(SharedString::from(format!("inline-row-{}", row.path)))
-                    .group(group.clone())
+    /// A ledger of entries: column headings, a row each, and the row that adds more last.
+    /// `children` are the entries shown (a kit shows only its non-items here);
+    /// `names` are the elements its add row offers.
+    pub(crate) fn render_ledger(&mut self, parent: &Row, children: &[&Row], names: &[&'static str], depth: usize, default_open: bool, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if children.is_empty() && names.is_empty() {
+            return div().into_any_element();
+        }
+        let cols = columns(parent, children);
+        let mut list = theme::ledger();
+        let tabular = children.iter().any(|c| !is_inline(c));
+        if tabular && !children.is_empty() {
+            let what = names.first().and_then(|n| schema::element(Some(&parent.name), n)).map(|s| s.label).unwrap_or("Entry");
+            list = list.child(
+                div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::S2))
-                    .py(px(2.))
-                    .child(div().flex_1().min_w(px(0.)).max_w(px(360.)).child(widget))
-                    .child(
-                        div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
-                            theme::danger_icon_button(SharedString::from(format!("rm-inline-{}", row.path)), "trash")
-                                .tooltip(|_, cx| cx.new(|_| Tooltip("Remove".into())).into())
-                                .on_click(cx.listener(move |this, _, _, cx| this.remove_module_element(&p2, cx))),
-                        ),
-                    )
-                    .into_any_element();
+                    .gap(px(theme::S3))
+                    .h(px(34.))
+                    .px(px(theme::LEDGER_PAD))
+                    .bg(color(theme::SURFACE))
+                    .text_size(px(12.))
+                    .text_color(color(theme::INK_3))
+                    .child(div().w(px(theme::LEDGER_LEAD)).flex_none())
+                    .child(div().w(gpui::relative(0.28)).flex_none().child(what))
+                    .children(cols.iter().map(|c| div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().child(c.label.clone())))
+                    .child(div().w(px(64.)).flex_none()),
+            );
+        }
+        for (i, c) in children.iter().enumerate() {
+            let row = self.render_row(c, &cols, &parent.attrs, depth, default_open, ids, window, cx);
+            let row = if depth == 0 { motion::stagger(div().child(row), SharedString::from(format!("li-{}", c.path)), i).into_any_element() } else { row };
+            list = list.child(div().when(tabular || i > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE))).child(row));
+        }
+        if !names.is_empty() {
+            list = list.child(self.add_row(&parent.path, &parent.name, names, !children.is_empty(), cx));
+        }
+        list.into_any_element()
+    }
+
+    /// The last row of a ledger: a dashed "+" and what can be added, side by side.
+    fn add_row(&self, path: &str, parent_name: &str, names: &[&'static str], ruled: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let label_of = |n: &'static str| schema::element(Some(parent_name), n).map(|s| s.label).unwrap_or(n);
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(theme::S5))
+            .min_h(px(theme::LEDGER_ROW_H))
+            .px(px(theme::LEDGER_PAD))
+            .bg(color(theme::BG))
+            .when(ruled, |d| d.border_t_1().border_color(color(theme::HAIRLINE)));
+        // A long list (every filter) is one button and a grouped menu, not a wall of names.
+        if names.len() > 6 {
+            return row.child(self.add_menu(path, parent_name, names, cx));
+        }
+        // Each "+" and its name are one button; with only one, the whole row is.
+        if let [n] = names {
+            let (n, p) = (*n, path.to_string());
+            return row.child(theme::add_button(SharedString::from(format!("add-{path}-{n}")), label_of(n)).flex_1().on_click(cx.listener(move |this, _, _, cx| this.add_module_child(&p, n, cx))));
+        }
+        row.children(names.iter().map(|&n| {
+            let p = path.to_string();
+            theme::add_button(SharedString::from(format!("add-{path}-{n}")), label_of(n)).on_click(cx.listener(move |this, _, _, cx| this.add_module_child(&p, n, cx)))
+        }))
+    }
+
+    /// Opens or closes a row. A closing row stays for its fold-away animation.
+    pub(crate) fn toggle_row(&mut self, path: &str, was_open: bool, cx: &mut Context<Self>) {
+        if !self.module_toggled.remove(path) {
+            self.module_toggled.insert(path.to_string());
+        }
+        self.seq += 1;
+        if was_open {
+            // Hold the page at least down to the bottom of the view, so a row folding
+            // away near the end doesn't pull everything up under the pointer.
+            if self.mode == Mode::Meta {
+                let bottom = f32::from(-self.meta_scroll.offset().y) + f32::from(self.meta_scroll.bounds().size.height);
+                self.scroll_hold = Some(self.scroll_hold.unwrap_or(0.).max(bottom));
             }
+            self.rows_closing.insert(path.to_string());
+            let p = path.to_string();
+            cx.spawn(async move |this, cx| {
+                // A frame past the animation, so the body goes once it's fully folded.
+                cx.background_executor().timer(std::time::Duration::from_millis(motion::EXIT_MS + 40)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.rows_closing.remove(&p) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.rows_closing.remove(path);
+        }
+        cx.notify();
+    }
+
+    /// A row's body, unfolding as it opens and folding away as it closes: its
+    /// height eases between nothing and what it measured last time.
+    pub(crate) fn fold(&self, path: &str, body: gpui::Div, closing: bool) -> AnyElement {
+        use gpui::AnimationExt;
+        let known = self.row_heights.borrow().get(path).copied();
+        let heights = self.row_heights.clone();
+        let key = path.to_string();
+        // A hidden sizer: after layout it notes the body's real height.
+        let sizer = gpui::canvas(move |b, _, _| {
+            heights.borrow_mut().insert(key.clone(), f32::from(b.size.height));
+        }, |_, _, _, _| {})
+        .absolute()
+        .inset_0();
+        // The body keeps its own height and is clipped as the fold shrinks; it never
+        // squeezes (which made its rows jump while closing).
+        let inner = div().relative().flex_none().w_full().child(body).child(sizer);
+        // Keyed only by the row and its direction, so the animation plays when the row
+        // opens or closes and not again when something else on the page changes
+        // (selecting a slot would otherwise refold the kit and lose the scroll).
+        let id = SharedString::from(format!("fold-{path}-{closing}"));
+        if closing {
+            let h = known.unwrap_or(0.);
+            div()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(inner)
+                .with_animation(id, gpui::Animation::new(std::time::Duration::from_millis(motion::EXIT_MS)).with_easing(motion::ease_in_out), move |d, t| d.h(px(h * (1. - t))).opacity(1. - t))
+                .into_any_element()
+        } else {
+            // The first time, before it's been measured, a generous cap stands in.
+            let h = known.unwrap_or(900.).max(1.);
+            div()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(inner)
+                .with_animation(id, gpui::Animation::new(std::time::Duration::from_millis(motion::ENTER_MS)).with_easing(motion::ease_out), move |d, t| if t >= 1. { d } else { d.max_h(px(h * t)).opacity(motion::lerp(0.4, 1., t)) })
+                .into_any_element()
+        }
+    }
+
+    /// The ⋯ on a row, and the same menu on right-click: show in map.xml, duplicate, remove.
+    pub(crate) fn row_menu(&self, path: &str, offset: usize, group: SharedString, cx: &mut Context<Self>) -> gpui::Div {
+        self.row_menu_inner(path, offset, group, true, cx)
+    }
+
+    /// The row menu; without its ⋯ (`trigger` false) it opens only on right-click.
+    fn row_menu_inner(&self, path: &str, offset: usize, group: SharedString, trigger_shown: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let key = format!("rowmenu-{path}");
+        let open = self.module_popup.as_deref() == Some(key.as_str());
+        let exiting = !open && self.popup_exit.as_deref() == Some(key.as_str());
+        let k = key.clone();
+        let trigger = theme::icon_button(SharedString::from(format!("more-{path}")), "m-more").tooltip(|_, cx| cx.new(|_| Tooltip("More".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_popup(&k, cx);
+        }));
+        let mut wrap = if trigger_shown {
+            div().relative().flex().flex_none().when(!open, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.))).child(trigger)
+        } else {
+            let _ = (trigger, group);
+            div().relative().flex().flex_none()
+        };
+        if open || exiting {
+            let (p1, p2, p3) = (path.to_string(), path.to_string(), path.to_string());
+            let list = menu()
+                .w(px(220.))
+                .child(crate::panels::outliner::menu_item(SharedString::from(format!("rm-xml-{path}")), "code", "Show in map.xml", false, cx.listener(move |this, _, w, cx| {
+                    this.close_popup(cx);
+                    if !this.xml_open {
+                        this.xml_anim += 1;
+                    }
+                    this.xml_open = true;
+                    this.reveal(offset, w, cx);
+                    let _ = &p1;
+                })))
+                .child(crate::panels::outliner::menu_item(SharedString::from(format!("rm-dup-{path}")), "copy", "Duplicate", false, cx.listener(move |this, _, _, cx| {
+                    this.close_popup(cx);
+                    this.duplicate_module_element(&p2, cx);
+                })))
+                .child(crate::panels::outliner::menu_divider())
+                .child(crate::panels::outliner::menu_item(SharedString::from(format!("rm-del-{path}")), "trash", "Remove", true, cx.listener(move |this, _, _, cx| {
+                    this.close_popup(cx);
+                    this.remove_module_element(&p3, cx);
+                })))
+                .when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
+            wrap = wrap.child(motion::dropdown(list, format!("{key}-{}", self.seq), open, 32.));
+        }
+        wrap
+    }
+
+    /// One entry in a ledger: its lead (team colour or wool), title and columns;
+    /// a click opens its form in place.
+    pub(crate) fn render_row(&mut self, row: &Row, cols: &[Col], shared: &[(String, String)], depth: usize, default_open: bool, ids: &HashMap<Namespace, Vec<String>>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let group = SharedString::from(format!("row-g-{}", row.path));
+        let menu_key = format!("rowmenu-{}", row.path);
+        let right_click = {
+            let k = menu_key.clone();
+            cx.listener(move |this: &mut Workspace, _: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.module_popup = Some(k.clone());
+                this.popup_exit = None;
+                cx.notify();
+            })
+        };
+        // An element that only holds a value (`<material>iron sword</material>`) is
+        // edited in place: nothing to open.
+        if let Some((text, kind)) = row.text.as_ref().filter(|_| is_inline(row)) {
+            let key = format!("{}#text", row.path);
+            let p = row.path.clone();
+            let widget: AnyElement = match (toggle_values(*kind), options(*kind, ids)) {
+                // An on/off value reads as its name and a switch: "Food goes down".
+                (Some(vals), _) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::S3))
+                    .child(div().w(gpui::relative(0.5)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(schema::element(row.parent.as_deref(), &row.name).map(|e| e.label).unwrap_or(row.label.as_str()).to_string()))
+                    .child(self.text_switch(&p, text.trim() == vals.0, vals, cx))
+                    .into_any_element(),
+                (None, Some(opts)) => self.render_picker(&key, &p, "#text", *kind, Some(text.as_str()), opts, cx),
+                (None, None) if *kind == Kind::Material => {
+                    let p = p.clone();
+                    self.material_field(key.clone(), text, window, cx, move |this, m, cx| this.set_module_text(&p, &m, cx))
+                }
+                (None, None) => self.module_input(key.clone(), text, !matches!(kind, Kind::Text | Kind::Material), kind_hint(*kind), window, cx, move |this, t, cx| this.set_module_text(&p, &t, cx)).into_any_element(),
+            };
+            return div()
+                .id(SharedString::from(format!("inline-row-{}", row.path)))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap(px(theme::S3))
+                .min_h(px(theme::LEDGER_ROW_H))
+                .px(px(theme::LEDGER_PAD))
+                .on_mouse_down(gpui::MouseButton::Right, right_click)
+                .child(div().w(px(theme::LEDGER_LEAD)).flex_none())
+                .child(div().flex_1().min_w(px(0.)).max_w(px(360.)).child(widget))
+                .child(div().flex_1())
+                // A list of single values (items not dropped, materials) keeps its
+                // bin in view: removing one is the common edit, not a menu away.
+                .when(toggle_values(*kind).is_none(), |d| d.child({
+                    let p = row.path.clone();
+                    theme::danger_icon_button(SharedString::from(format!("rm-inline-{}", row.path)), "trash")
+                        .tooltip(|_, cx| cx.new(|_| Tooltip("Remove (⌘Z undoes)".into())).into())
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_module_element(&p, cx)))
+                }))
+                .child(self.row_menu_inner(&row.path, row.offset, group, false, cx))
+                .into_any_element();
         }
         let open = default_open != self.module_toggled.contains(&row.path);
         let path = row.path.clone();
-        let offset = row.offset;
-        let group = SharedString::from(format!("row-g-{}", row.path));
+        let lead: AnyElement = match row.swatch {
+            Some(c) => div().size(px(12.)).rounded(px(3.)).bg(rgb3(c, 1.)).into_any_element(),
+            None => div().into_any_element(),
+        };
+        let value_cell = |c: &Col| -> AnyElement {
+            let own = row.attrs.iter().find(|(n, _)| *n == c.attr).map(|(_, v)| v.trim().to_string());
+            let from_shared = own.is_none().then(|| shared.iter().find(|(n, _)| *n == c.attr).map(|(_, v)| v.trim().to_string())).flatten();
+            let cell = div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis();
+            match (own, from_shared) {
+                (Some(v), _) => cell.font_family(theme::MONO).text_size(px(12.)).child(cell_text(&v)).into_any_element(),
+                (None, Some(v)) => cell
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(color(theme::INK_3))
+                    .child(icon("link", 13.).text_color(color(theme::INK_3)))
+                    .child(div().font_family(theme::MONO).text_size(px(12.)).overflow_hidden().text_ellipsis().child(cell_text(&v)))
+                    .into_any_element(),
+                (None, None) => cell.text_color(color(theme::INK_3)).child("—").into_any_element(),
+            }
+        };
+        let cells: Vec<AnyElement> = cols.iter().map(value_cell).collect();
         let header = div()
             .id(SharedString::from(format!("row-{}", row.path)))
             .group(group.clone())
+            .relative()
             .flex()
             .items_center()
-            .gap(px(theme::S2))
-            .h(px(36.))
-            .px(px(theme::S2))
-            .rounded(px(theme::R))
+            .gap(px(theme::S3))
+            .h(px(theme::LEDGER_ROW_H))
+            .px(px(theme::LEDGER_PAD))
             .cursor_pointer()
-            .hover(|s| s.bg(color(theme::SURFACE)))
+            .when(open, |d| d.bg(color(theme::SURFACE)))
+            .when(!open, |d| d.hover(|s| s.bg(color(theme::SURFACE))))
+            .on_mouse_down(gpui::MouseButton::Right, right_click)
             // Drag a row onto a sibling to reorder them (spawns, kits, teams…).
             .on_drag(RowDrag { path: row.path.clone(), label: row.label.clone() }, |d, _, _, cx| {
                 let t = d.label.clone();
@@ -890,109 +1313,49 @@ impl Workspace {
                 let to = row.path.clone();
                 move |this, d: &RowDrag, _, cx| this.move_module_row(&d.path, &to, cx)
             }))
-            .child(div().w(px(8.)).ml(px(-6.)).opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(icon("grip", 12.).text_color(color(theme::INK_3))))
-            .child(motion::chevron(SharedString::from(format!("chev-{}-{open}", row.path)), open, color(theme::INK_3)))
-            .when_some(row.swatch, |d, c| d.child(theme::swatch(rgb3(c, 1.))))
-            // The title keeps its room; the summary gives way first.
-            .child(div().flex_none().max_w(px(360.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(row.label.clone()))
-            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color(theme::INK_3)).child(row.summary.clone()))
+            .child(div().absolute().left(px(1.)).top(px(16.)).opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(icon("grip", 12.).text_color(color(theme::INK_3))))
+            .child(div().w(px(theme::LEDGER_LEAD)).flex_none().flex().justify_center().child(lead))
             .child(
                 div()
-                    .flex()
-                    .opacity(0.)
-                    .group_hover(group, |s| s.opacity(1.))
-                    .child(theme::icon_button(SharedString::from(format!("line-{}", row.path)), "code").tooltip(|_, cx| cx.new(|_| Tooltip("Show in map.xml".into())).into()).on_click(cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        if !this.xml_open {
-                            this.xml_anim += 1;
-                        }
-                        this.xml_open = true;
-                        this.reveal(offset, w, cx);
-                    })))
-                    .child({
-                        let p = path.clone();
-                        theme::icon_button(SharedString::from(format!("dup-{}", row.path)), "copy").tooltip(|_, cx| cx.new(|_| Tooltip("Duplicate".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.duplicate_module_element(&p, cx);
-                        }))
-                    })
-                    .child({
-                        let p = path.clone();
-                        theme::danger_icon_button(SharedString::from(format!("del-{}", row.path)), "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_module_element(&p, cx);
-                        }))
-                    }),
+                    .when(!cols.is_empty(), |d| d.w(gpui::relative(0.28)).flex_none())
+                    .when(cols.is_empty(), |d| d.flex_none().max_w(px(360.)))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(row.label.clone()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.module_toggled.remove(&path) {
-                    this.module_toggled.insert(path.clone());
-                }
-                this.seq += 1;
-                cx.notify();
-            }));
+            .children(cells)
+            // With no columns, the summary says what it is.
+            .when(cols.is_empty(), |d| d.child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color(theme::INK_3)).child(row.summary.clone())))
+            .child(self.row_menu(&row.path, row.offset, group, cx))
+            .child(div().w(px(28.)).flex_none().flex().justify_center().child(motion::chevron(SharedString::from(format!("chev-{}-{open}", row.path)), open, color(theme::INK_3))))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&path, open, cx)));
         let mut out = div().flex().flex_col().child(header);
-        if open {
-            // The body's labels line up with this row's title; nested values
-            // still start on the page's one value line (see render_field).
-            let mut body = div().flex().flex_col().gap(px(theme::GROUP_GAP)).pl(px(theme::INDENT)).pb(px(theme::S5));
-            self.field_indent += theme::INDENT;
+        let closing = !open && self.rows_closing.contains(&row.path);
+        if open || closing {
+            // The form lines its labels up with the row's title, and its values
+            // with the page's one value line (see render_field).
+            // A kit's inventory needs the room, so its body starts at the row's edge.
+            let inset = if row.name == "kit" { theme::LEDGER_PAD + 1. } else { theme::LEDGER_PAD + theme::LEDGER_LEAD + theme::S3 + 1. };
+            let mut body = div().flex().flex_col().gap(px(theme::GROUP_GAP)).bg(color(theme::SURFACE)).pl(px(inset)).pr(px(theme::LEDGER_PAD)).pt(px(theme::S1)).pb(px(theme::S4));
+            self.field_indent += inset;
             if row.name == "kit" {
                 body = body.child(self.render_fields(row, ids, window, cx)).child(self.render_kit(row, ids, window, cx));
             } else {
                 if !(row.attrs.is_empty() && row.text.is_none() && row.unset.is_empty()) {
                     body = body.child(self.render_fields(row, ids, window, cx));
                 }
-                if !row.children.is_empty() {
-                    let child_default = row.children.len() <= 3;
-                    let mut list = div().flex().flex_col();
-                    for (i, c) in row.children.iter().enumerate() {
-                        list = list.when(i > 0 && !is_inline(c), |d| d.child(theme::hairline())).child(self.render_row(c, depth + 1, child_default, ids, window, cx));
-                    }
-                    body = body.child(list);
-                }
-                if !row.addable.is_empty() {
-                    body = body.child(self.add_buttons(&row.path, &row.name, row.addable, cx));
+                if !row.children.is_empty() || !row.addable.is_empty() {
+                    let kids: Vec<&Row> = row.children.iter().collect();
+                    let child_default = kids.len() == 1;
+                    body = body.child(self.render_ledger(row, &kids, row.addable, depth + 1, child_default, ids, window, cx));
                 }
             }
-            self.field_indent -= theme::INDENT;
-            // The body is revealed under a mask: it slides out from beneath the header.
-            out = out.child(div().overflow_hidden().child(motion::enter(body, SharedString::from(format!("body-{}-{}", row.path, open)), -8.)));
+            self.field_indent -= inset;
+            out = out.child(self.fold(&row.path, body, closing));
         }
         out.into_any_element()
-    }
-
-    fn add_buttons(&self, path: &str, parent_name: &str, names: &'static [&'static str], cx: &mut Context<Self>) -> gpui::Div {
-        self.add_buttons_for(path, parent_name, names, cx)
-    }
-
-    /// "+ Label" buttons that add each child from its template.
-    pub(crate) fn add_buttons_for(&self, path: &str, parent_name: &str, names: &[&'static str], cx: &mut Context<Self>) -> gpui::Div {
-        // A long list (every filter) is one button and a grouped menu, not a wall of buttons.
-        if names.len() > 10 {
-            return self.add_menu(path, parent_name, names, cx);
-        }
-        // The row hangs its padding, so the first "+" sits on the text line.
-        div().flex().flex_wrap().gap(px(theme::S1)).ml(px(-theme::S2 - 2.)).children(names.iter().map(|&n| {
-            let label = schema::element(Some(parent_name), n).map(|s| s.label).unwrap_or(n);
-            let p = path.to_string();
-            div()
-                .id(SharedString::from(format!("add-{path}-{n}")))
-                .flex()
-                .items_center()
-                .gap(px(theme::S1))
-                .h(px(28.))
-                .px(px(theme::S2))
-                .rounded(px(theme::R))
-                .text_color(color(theme::INK_2))
-                .cursor_pointer()
-                .hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK)))
-                .active(|s| s.opacity(0.8))
-                .gap(px(6.))
-                .child(icon("plus", 14.).text_color(color(theme::ACCENT)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.add_module_child(&p, n, cx)))
-        }))
     }
 
     /// "+ Add" with a menu of what can go here, in groups when they're filters.
@@ -1005,11 +1368,12 @@ impl Workspace {
         } else {
             vec![("", names.to_vec())]
         };
-        let what = if names.iter().all(|n| schema::FILTERS.contains(n)) { "Filter" } else { "Add" };
+        let what = if names.iter().all(|n| schema::FILTERS.contains(n)) { "Filter" } else { "Add…" };
         let k = key.clone();
-        let mut wrap = div().relative().flex().child(theme::quiet_button(SharedString::from(key.clone()), "plus", what).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx))));
+        let trigger = theme::add_button(SharedString::from(key.clone()), what).when(open, |d| d.text_color(color(theme::INK))).on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(&k, cx)));
+        let mut wrap = div().relative().flex().child(trigger);
         if open || exiting {
-            let mut list = div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().max_h(px(380.)).overflow_y_scroll().py(px(4.));
+            let mut list = div().id(SharedString::from(format!("{key}-list"))).flex().flex_col().max_h(px(380.)).overflow_y_scroll().track_scroll(&self.menu_scroll).py(px(4.));
             let mut n = 0usize;
             for (g, items) in groups {
                 if !g.is_empty() {
@@ -1064,56 +1428,60 @@ impl Workspace {
         };
         let spec = schema::module(tag);
         let title = spec.map(|s| s.label.to_string()).unwrap_or_else(|| format!("<{tag}>"));
+        let title = SharedString::from(title);
         let about = SharedString::from(spec.map(|s| s.about).unwrap_or("No description of this module yet; its elements are still editable."));
+        // The module's icon in a tinted tile, its title and what it does.
+        let tile = div().size(px(40.)).flex_none().rounded(px(8.)).bg(color(theme::ACCENT_FILL)).flex().items_center().justify_center().child(icon(crate::icons::module_icon(tag), 22.).text_color(color(theme::ACCENT)));
         let mut head = div()
             .flex()
-            .items_center()
-            .gap(px(theme::S2))
-            .child(theme::h1(title))
-            .child(div().id("about").child(icon("info", 16.).text_color(color(theme::INK_3))).tooltip(move |_, cx| cx.new(|_| Tooltip(about.clone())).into()))
-            .child(div().flex_1());
+            .items_start()
+            .gap(px(14.))
+            .child(tile)
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.)).child(theme::h1(title.clone())).child(div().max_w(px(600.)).text_color(color(theme::INK_2)).child(about)));
         if tag == "regions" {
             head = head.child(theme::button("to-regions", "Draw in 3D").on_click(cx.listener(|this, _, w, cx| this.set_mode(Mode::Regions, w, cx))));
         }
         let head = head
-            .child({
-                let tag = tag.to_string();
-                theme::danger_icon_button("remove-module", "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove this module from the map (⌘Z undoes)".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.remove_module(&tag, cx)))
-            })
+            .child(self.module_more_menu(tag, cx))
             // Room for the map.xml toggle in the corner.
-            .child(div().w(px(36.)));
-        let mut col = div().flex().flex_col().gap(px(theme::S5)).child(head);
+            .child(div().w(px(36.)).flex_none());
+        let mut col = div().flex().flex_col().gap(px(theme::S6)).child(head);
         if containers.is_empty() {
             return col.child(label("This module isn't in the map any more.")).into_any_element();
         }
         for c in &containers {
-            if !c.attrs.is_empty() || c.text.is_some() || !c.unset.is_empty() {
-                // Settings here apply to every element below that doesn't set its own.
-                let shared = !c.addable.is_empty() && schema::module(tag).is_some_and(|m| m.fields.len() < schema::module_fields(tag).len());
+            let has_settings = !c.attrs.is_empty() || c.text.is_some() || !c.unset.is_empty();
+            let entries = !c.addable.is_empty();
+            if has_settings {
+                // Settings here apply to every entry below that doesn't set its own.
+                let shared = entries && schema::module(tag).is_some_and(|m| m.fields.len() < schema::module_fields(tag).len());
+                let mut group = div().flex().flex_col().gap(px(theme::S3));
                 if shared {
-                    col = col.child(
+                    let noun = every_noun(tag);
+                    group = group.child(
                         div()
-                            .id(SharedString::from(format!("shared-{tag}")))
                             .flex()
-                            .items_center()
-                            .gap(px(theme::S2))
-                            .child(theme::h2("For all of them"))
-                            .child(icon("info", 14.).text_color(color(theme::INK_3)))
-                            .tooltip(|_, cx| cx.new(|_| Tooltip("Set here, an option applies to every one below unless it sets its own.".into())).into()),
+                            .items_baseline()
+                            .gap(px(10.))
+                            .child(theme::h2(format!("Every {noun}")))
+                            .child(div().text_color(color(theme::INK_3)).child(format!("Each {noun} below takes these unless it sets its own."))),
                     );
                 }
-                // In by the rows' own padding, so actions line up with the rows' actions.
-                col = col.child(self.render_fields(c, &ids, window, cx).pr(px(theme::S2)));
+                group = group.child(div().py(px(theme::S3)).border_t_1().border_b_1().border_color(color(theme::HAIRLINE)).child(self.render_fields(c, &ids, window, cx)));
+                col = col.child(group);
             }
-            let default_open = c.children.len() <= 3;
-            let mut list = div().flex().flex_col();
-            for (i, r) in c.children.iter().enumerate() {
-                let row = self.render_row(r, 0, default_open, &ids, window, cx);
-                list = list.when(i > 0 && !is_inline(r), |d| d.child(theme::hairline())).child(motion::stagger(div().child(row), SharedString::from(format!("li-{tag}-{}", r.path)), i));
-            }
-            col = col.child(list);
-            if !c.addable.is_empty() {
-                col = col.child(self.add_buttons(&c.path, tag, c.addable, cx));
+            if entries {
+                let kids: Vec<&Row> = c.children.iter().collect();
+                let n = kids.len();
+                let ledger = self.render_ledger(c, &kids, c.addable, 0, n == 1, &ids, window, cx);
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::S3))
+                        .child(div().flex().items_baseline().gap(px(10.)).child(theme::h2(title.clone())).when(n > 0, |d| d.child(div().font_family(theme::MONO).text_size(px(12.)).text_color(color(theme::INK_3)).child(n.to_string()))))
+                        .child(ledger),
+                );
             }
         }
         col.into_any_element()
@@ -1152,6 +1520,40 @@ mod tests {
         assert_eq!(time.text, Some(("10m".to_string(), Kind::Duration)));
         let names: Vec<String> = modules_in(&doc).into_iter().map(|m| m.tag).collect();
         assert_eq!(names, vec!["wools", "time"]);
+    }
+    #[test]
+    fn ledger_columns_skip_what_the_title_says() {
+        let xml = "<map>\n<teams><team id=\"red\" color=\"red\">Red Team</team><team id=\"blue\" color=\"blue\">Blue Team</team></teams>\n<spawns kit=\"spawn-kit\">\n    <spawn team=\"red\" yaw=\"90\"><regions><point>0,0,0</point></regions></spawn>\n    <spawn team=\"blue\" yaw=\"-90\" kit=\"other\"/>\n</spawns>\n</map>";
+        let doc = Document::parse(xml);
+        let lines = pgm_xml::syntax::LineIndex::new(xml);
+        let spawns = build_row(&doc, resolve(&doc, "1").unwrap(), &lines);
+        // An unnamed spawn goes by its team's name.
+        assert_eq!(spawns.children[0].label, "Red Team");
+        let kids: Vec<&Row> = spawns.children.iter().collect();
+        let cols: Vec<String> = columns(&spawns, &kids).into_iter().map(|c| c.attr).collect();
+        // The team is the title; the shared kit shows as a column for every spawn.
+        assert!(!cols.contains(&"team".to_string()), "{cols:?}");
+        assert!(cols.contains(&"kit".to_string()) && cols.contains(&"yaw".to_string()), "{cols:?}");
+        assert!(cols.len() <= 3);
+    }
+
+    #[test]
+    fn unnamed_entries_go_by_what_they_hold() {
+        let xml = "<map>\n<kill-rewards>\n    <kill-reward><item amount=\"1\" material=\"golden apple\"/><item amount=\"8\" material=\"arrow\"/></kill-reward>\n    <kill-reward kit=\"a\"/>\n    <kill-reward kit=\"b\"/>\n</kill-rewards>\n</map>";
+        let doc = Document::parse(xml);
+        let lines = pgm_xml::syntax::LineIndex::new(xml);
+        let rewards = build_row(&doc, resolve(&doc, "0").unwrap(), &lines);
+        let labels: Vec<&str> = rewards.children.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["golden apple × 1, arrow × 8", "Kill reward 2", "Kill reward 3"]);
+    }
+
+    #[test]
+    fn every_entry_has_a_name() {
+        assert_eq!(every_noun("spawns"), "spawn");
+        assert_eq!(every_noun("kill-rewards"), "kill reward");
+        assert_eq!(every_noun("control-points"), "control point");
+        assert_eq!(every_noun("classes"), "class");
+        assert_eq!(every_noun("hills"), "control point");
     }
 }
 

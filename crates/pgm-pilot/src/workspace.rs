@@ -181,6 +181,10 @@ pub struct Workspace {
     pub module_inputs: HashMap<String, Entity<LineInput>>,
     /// Rows whose open/closed state differs from their default.
     pub module_toggled: HashSet<String>,
+    /// Rows closing right now, kept on screen while their body folds away.
+    pub rows_closing: HashSet<String>,
+    /// Each open row body's last measured height, so it can fold and unfold smoothly.
+    pub row_heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
     /// Unset fields the user chose to fill in.
     pub module_pending: HashSet<String>,
     /// The open option picker, by field key.
@@ -251,6 +255,12 @@ pub struct Workspace {
     pub field_indent: f32,
     /// The scroll of the module pages (also set by PGM_PILOT_SCROLL, for screenshots).
     pub meta_scroll: gpui::ScrollHandle,
+    /// After a row near the bottom closes, the page keeps at least this height, so
+    /// the view doesn't jump; it gives way as the page is scrolled back up.
+    pub scroll_hold: Option<f32>,
+    /// The open menu's list scroll. A closing menu is drawn again for its fade-out;
+    /// sharing this keeps it where it was instead of jumping back to the top.
+    pub menu_scroll: gpui::ScrollHandle,
     pub toast_n: usize,
     /// Whether the map.xml panel is shown beside the module forms.
     pub xml_open: bool,
@@ -260,6 +270,8 @@ pub struct Workspace {
     pub tab_from: Option<usize>,
     pub message: Option<(String, bool)>,
     pub author_names: HashMap<String, String>,
+    /// Each author's face from their skin, by UUID; `None` once asked with no skin to show.
+    pub author_heads: HashMap<String, Option<std::sync::Arc<gpui::RenderImage>>>,
     pub recent: Vec<PathBuf>,
     pub start_fresh: bool,
     _subs: Vec<Subscription>,
@@ -340,6 +352,7 @@ impl Workspace {
         }
         for i in &bound_inputs {
             checked(i, check(v::number), cx);
+            i.update(cx, |i, _| i.centered = true);
         }
         checked(&id_input, check(v::id), cx);
         checked(&rename, check(v::id), cx);
@@ -369,6 +382,8 @@ impl Workspace {
             meta_section: "info".into(),
             module_inputs: HashMap::new(),
             module_toggled: HashSet::new(),
+            rows_closing: HashSet::new(),
+            row_heights: Default::default(),
             module_pending: HashSet::new(),
             module_popup: None,
             popup_exit: None,
@@ -384,11 +399,13 @@ impl Workspace {
             field_label_w: theme::LABEL_W,
             field_indent: 0.,
             meta_scroll: gpui::ScrollHandle::new(),
+            scroll_hold: None,
+            menu_scroll: gpui::ScrollHandle::new(),
             toast_n: 0,
             xml_w: 480.,
             xml_drag: None,
             xml_anim: 0,
-            dock_collapsed: false,
+            dock_collapsed: crate::ui_prefs::load().dock_collapsed,
             outline_collapsed: Default::default(),
             outline_hidden: Default::default(),
             outline_open: Default::default(),
@@ -415,6 +432,7 @@ impl Workspace {
             tab_from: None,
             message: None,
             author_names: HashMap::new(),
+            author_heads: HashMap::new(),
             recent: recent::load(),
             start_fresh: false,
             _subs: Vec::new(),
@@ -636,7 +654,7 @@ impl Workspace {
             text = pgm_xml::apply_edits(&text, &[edit]);
         }
         self.attach_editor(text, true, window, cx);
-        self.message = Some((format!("Started from the {} template. Replace its placeholder regions by drawing your own, then save with ⌘S.", t.name), false));
+        self.message = Some((format!("Started from the {} template. Draw its spawns and objectives in Regions, then save with ⌘S.", t.name), false));
         cx.notify();
     }
 
@@ -1339,6 +1357,7 @@ impl Workspace {
                         let contributor = this.add_as_contributor;
                         this.edit_doc(cx, |doc| model::add_person(doc, contributor, Some(&profile.id), &profile.name, None).into_iter().collect());
                         this.author_input.update(cx, |i, cx| i.set_content("", cx));
+                        this.lookup_author_heads(cx);
                         (format!("Added {} ({})", profile.name, profile.id), false)
                     }
                     Ok(None) => (format!("No Minecraft account is called {name}"), true),
@@ -1362,6 +1381,7 @@ impl Workspace {
             .filter_map(|a| a.uuid.clone())
             .filter(|u| !self.author_names.contains_key(u))
             .collect();
+        self.lookup_author_heads(cx);
         if missing.is_empty() {
             return;
         }
@@ -1374,6 +1394,55 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Fetches the faces of people listed by UUID, once each per session.
+    fn lookup_author_heads(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let meta = model::meta(editor.read(cx).doc());
+        let missing: Vec<String> = meta.authors.iter().chain(&meta.contributors).filter_map(|a| a.uuid.as_ref().map(|u| u.trim().to_ascii_lowercase())).filter(|u| !self.author_heads.contains_key(u)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        // Asked once: no repeats while they load, or if there's no skin.
+        for u in &missing {
+            self.author_heads.insert(u.clone(), None);
+        }
+        let task = cx.background_spawn(async move {
+            missing
+                .into_iter()
+                .filter_map(|u| {
+                    let face = mojang::head_for_uuid(&u).ok().flatten()?;
+                    // Blown up without smoothing, so the pixels stay crisp; GPUI wants BGRA.
+                    let mut big = image::imageops::resize(&face, 64, 64, image::imageops::FilterType::Nearest);
+                    for p in big.pixels_mut() {
+                        p.0.swap(0, 2);
+                    }
+                    Some((u, std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(big)]))))
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                for (u, img) in found {
+                    this.author_heads.insert(u, Some(img));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Folds the Regions view's panel away or back, and remembers it for next time.
+    pub fn set_dock_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.dock_collapsed != collapsed {
+            self.dock_collapsed = collapsed;
+            let mut prefs = crate::ui_prefs::load();
+            prefs.dock_collapsed = collapsed;
+            crate::ui_prefs::save(&prefs);
+        }
+        cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1761,6 +1830,16 @@ impl Render for Workspace {
             .font_family(theme::SANS)
             .key_context("Workspace")
             .track_focus(&self.focus)
+            // Escape closes an open menu (an add menu, a picker, a row's ⋯) before
+            // anything else sees it: a text field keeps its text, the 3D view its selection.
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && (this.module_popup.is_some() || this.module_context.is_some() || this.region_context.is_some()) {
+                    cx.stop_propagation();
+                    this.module_context = None;
+                    this.region_context = None;
+                    this.close_popup(cx);
+                }
+            }))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))

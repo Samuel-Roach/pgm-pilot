@@ -14,30 +14,49 @@ macro_rules! templates {
     };
 }
 
+/// How many of the first templates are the popular gamemodes.
+pub const POPULAR: usize = 6;
+
+// The popular gamemodes first, then the rest; each group alphabetical.
 templates! {
-    "ctw" => "Capture the Wool",
-    "dtm" => "Destroy the Monument",
-    "dtc" => "Destroy the Core",
     "ctf" => "Capture the Flag",
+    "ctw" => "Capture the Wool",
+    "dtc" => "Destroy the Core",
+    "dtm" => "Destroy the Monument",
     "koth" => "King of the Hill",
-    "tdm" => "Deathmatch",
-    "blitz" => "Blitz",
-    "rage" => "Rage",
-    "br" => "Blitz: Rage",
-    "scorebox" => "Scorebox",
-    "ffa" => "Free for All",
-    "kotf" => "King of the Flag",
+    "tdm" => "Team Deathmatch",
     "5cp" => "5 Control Points",
-    "cp" => "Control the Point",
-    "mixed" => "Mixed",
-    "ad" => "Attack/Defend",
-    "rfw" => "Race for Wool",
-    "bridge" => "Bridge",
-    "ffb" => "Flag Football",
-    "payload" => "Payload",
-    "infection" => "Infection",
-    "bedwars" => "Bed Wars",
-    "sg" => "Survival Games",
-    "skywars" => "Skywars",
     "arcade" => "Arcade",
+    "ad" => "Attack/Defend",
+    "bedwars" => "Bed Wars",
+    "blitz" => "Blitz",
+    "br" => "Blitz: Rage",
+    "bridge" => "Bridge",
+    "cp" => "Control the Point",
+    "ffb" => "Flag Football",
+    "ffa" => "Free for All",
+    "infection" => "Infection",
+    "kotf" => "King of the Flag",
+    "mixed" => "Mixed",
+    "payload" => "Payload",
+    "rfw" => "Race for Wool",
+    "rage" => "Rage",
+    "scorebox" => "Scorebox",
+    "skywars" => "Skywars",
+    "sg" => "Survival Games",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popular_first_then_the_rest_each_alphabetical() {
+        let names: Vec<String> = TEMPLATES.iter().map(|t| t.name.to_lowercase()).collect();
+        let ids: Vec<&str> = TEMPLATES[..POPULAR].iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["ctf", "ctw", "dtc", "dtm", "koth", "tdm"]);
+        for group in [&names[..POPULAR], &names[POPULAR..]] {
+            assert!(group.is_sorted(), "{group:?}");
+        }
+    }
 }

@@ -1,0 +1,45 @@
+//! Interface choices that hold for every map, in `~/.pgm-pilot/ui.json`:
+//! whether the Regions view's bottom panel is hidden.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    /// The Regions view's panel (map.xml, problems) is folded away.
+    pub dock_collapsed: bool,
+}
+
+fn file() -> Option<PathBuf> {
+    std::env::home_dir().map(|h| h.join(".pgm-pilot").join("ui.json"))
+}
+
+pub fn load() -> UiPrefs {
+    file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn save(prefs: &UiPrefs) {
+    let Some(f) = file() else { return };
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(f, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_read_back_and_tolerate_old_files() {
+        let p = UiPrefs { dock_collapsed: true };
+        let s = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<UiPrefs>(&s).unwrap(), p);
+        // A file from a later version with other keys, or an empty one, still loads.
+        assert_eq!(serde_json::from_str::<UiPrefs>(r#"{"other": 1}"#).unwrap(), UiPrefs::default());
+    }
+}

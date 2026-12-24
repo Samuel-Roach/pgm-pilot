@@ -39,6 +39,8 @@ pub const RAISED: u32 = 0x1c2024;
 pub const RAISED_2: u32 = 0x23282d;
 pub const HAIRLINE: u32 = 0x23272b;
 pub const HAIRLINE_STRONG: u32 = 0x30353a;
+/// Dashed outlines: values that aren't set here, and things you can add.
+pub const DASH: u32 = 0x3a4046;
 /// Primary text.
 pub const INK: u32 = 0xe8e6e1;
 /// Secondary text: labels, summaries.
@@ -80,8 +82,6 @@ pub const NUM_W: f32 = 88.;
 pub const LABEL_W: f32 = 176.;
 /// The label column of a form in a side panel (the region inspector).
 pub const PANEL_LABEL_W: f32 = 72.;
-/// How far a nested form is indented: its labels line up with its row's title.
-pub const INDENT: f32 = 40.;
 /// Space between groups of related rows; rows inside a group sit S1 apart.
 pub const GROUP_GAP: f32 = S4;
 
@@ -174,6 +174,73 @@ pub fn quiet_button(id: impl Into<gpui::ElementId>, icon_name: &'static str, tex
         .hover(|s| s.bg(color(RAISED)).text_color(color(INK)))
         .active(|s| s.opacity(0.8))
         .child(crate::icons::icon(icon_name, 14.).text_color(color(ACCENT)))
+        .child(text.into())
+}
+
+/// A setting you can add, as a dashed pill under the group it joins: "+ Pitch".
+/// Dashed means "not set here"; a solid fill means it is.
+pub fn add_pill(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(13.))
+        .border_1()
+        .border_dashed()
+        .border_color(color(DASH))
+        .text_size(px(12.))
+        .text_color(color(INK_2))
+        .cursor_pointer()
+        .hover(|s| s.border_color(color(INK_3)).text_color(color(INK)))
+        .active(|s| s.opacity(0.8))
+        .child(text.into())
+}
+
+/// The list of a module's entries: one bordered box, a row each, hairlines between.
+pub const LEDGER_PAD: f32 = S3;
+/// A row in a ledger.
+pub const LEDGER_ROW_H: f32 = 44.;
+/// The lead column of a ledger row: a team swatch, an icon or the add row's "+".
+pub const LEDGER_LEAD: f32 = 28.;
+
+pub fn ledger() -> Div {
+    div().flex().flex_col().rounded(px(8.)).border_1().border_color(color(HAIRLINE)).overflow_hidden()
+}
+
+/// The "+" in a ledger's add row: a dashed tile in the lead column.
+/// The dashed "+", brightening with the button it belongs to.
+fn add_tile_in(group: Option<SharedString>) -> Div {
+    let tile = div().size(px(20.)).rounded(px(5.)).border_1().border_dashed().border_color(color(0x4a5056)).flex().items_center().justify_center().child(crate::icons::icon("plus", 12.).text_color(color(ACCENT)));
+    let tile = match group {
+        Some(g) => tile.group_hover(g, |s| s.border_color(color(INK_3)).bg(color(ACCENT_FILL))),
+        None => tile,
+    };
+    div().size(px(LEDGER_LEAD)).flex_none().flex().items_center().justify_center().child(tile)
+}
+
+/// One thing a ledger's add row adds: the dashed "+" and its name, one button.
+pub fn add_button(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let id: gpui::ElementId = id.into();
+    let group: SharedString = format!("add-{id}").into();
+    div()
+        .id(id)
+        .group(group.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(S3))
+        .h(px(LEDGER_ROW_H - 8.))
+        .pr(px(S3))
+        .rounded(px(R))
+        .text_color(color(INK_2))
+        .cursor_pointer()
+        .hover(|s| s.text_color(color(INK)))
+        .active(|s| s.opacity(0.8))
+        .child(add_tile_in(Some(group)))
         .child(text.into())
 }
 

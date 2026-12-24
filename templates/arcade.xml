@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <players max="24" colors="true"/>
 <kits>
     <kit id="spawn-kit">
@@ -23,17 +26,9 @@
     </kit>
 </kits>
 <spawns>
-    <spawn kit="spawn-kit" spread="true" safe="true">
-        <regions>
-            <cylinder id="player-spawn" base="0.5,64,0.5" radius="20" height="1"/>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
+<regions>
+</regions>
 <score>
     <kills>1</kills>
 </score>

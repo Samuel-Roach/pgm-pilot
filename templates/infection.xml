@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <teams>
     <team id="infected-team" color="dark green" plural="true" min="1" max="5">Infected</team>
     <team id="human-team" color="yellow" plural="true" min="1" max="40">Humans</team>
@@ -32,27 +35,9 @@
     <time id="after-30s">30s</time>
 </filters>
 <spawns>
-    <spawn team="human-team" kit="human-kit">
-        <regions>
-            <point>0.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="human-team" kit="infect-kit" filter="after-30s">
-        <regions>
-            <point>0.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="infected-team" kit="infected-kit">
-        <regions>
-            <point>40.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
+<regions>
+</regions>
 <blitz filter="never" join-filter="always"/>
 <time>8m</time>
 <hunger>

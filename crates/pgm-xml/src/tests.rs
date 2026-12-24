@@ -221,6 +221,8 @@ fn every_gamemode_template_is_clean() {
         let root = doc.root_element().unwrap();
         let tag = doc.child_elements(root).find(|&c| doc.name(c) == Some("gamemode")).and_then(|g| doc.simple_text(g));
         assert_eq!(tag.as_deref().map(str::trim), Some(gm), "{name}: <gamemode> must match the file name");
+        let credits = crate::model::meta(&doc).contributors;
+        assert!(credits.iter().any(|c| c.uuid.as_deref() == Some("b03360db-b8cd-49de-8ba1-b7920c2238a9") && c.contribution.as_deref() == Some("PGM Pilot development")), "{name}: credits Obelistics");
         assert!(team_only_filters(&doc).is_empty() || gm == "ffa" || gm == "arcade" || gm == "sg" || gm == "skywars", "{name}: missing only-team filters");
     }
     assert_eq!(count, 25, "one template per PGM gamemode");

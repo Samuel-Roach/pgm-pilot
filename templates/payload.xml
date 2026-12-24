@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <teams>
     <team id="attackers" color="red" max="12" max-overfill="16">Attackers</team>
     <team id="defenders" color="blue" max="12" max-overfill="16">Defenders</team>
@@ -26,41 +29,14 @@
     </kit>
 </kits>
 <spawns>
-    <spawn team="attackers" kit="spawn-kit" yaw="-90">
-        <regions>
-            <point>-50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="defenders" kit="spawn-kit" yaw="90">
-        <regions>
-            <point>50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
 <filters>
     <team id="only-attackers">attackers</team>
     <team id="only-defenders">defenders</team>
 </filters>
 <regions>
-    <union id="spawns">
-        <cuboid id="attackers-spawn" min="-55,60,-5" max="-44,72,6"/>
-        <cuboid id="defenders-spawn" min="45,60,-5" max="56,72,6"/>
-    </union>
-    <apply enter="only-attackers" region="attackers-spawn" message="You may not enter the enemy spawn!"/>
-    <apply enter="only-defenders" region="defenders-spawn" message="You may not enter the enemy spawn!"/>
-    <apply block="never" region="spawns" message="You may not modify spawns!"/>
 </regions>
 <payloads capture-filter="only-attackers" radius="3.5" permanent="true" show-progress="true" neutral-state="true">
-    <payload id="payload" location="0.5,64,-40.5" name="Payload">
-        <captured>
-            <cuboid min="-2,64,40" max="3,68,45"/>
-        </captured>
-    </payload>
 </payloads>
 <time>10m</time>
 <hunger>

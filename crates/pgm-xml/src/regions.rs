@@ -213,7 +213,8 @@ pub fn duplicate_after(doc: &Document, el: NodeId) -> Option<(TextEdit, Option<S
 }
 
 /// Adds `<spawn team="…" region="…"/>` to `<spawns>` (creating it if needed),
-/// copying the `kit` of the first existing team spawn.
+/// copying the `kit` of the first existing team spawn, or, for the first spawn,
+/// using the map's kit when it has only one.
 pub fn add_team_spawn(doc: &Document, team: &str, region: &str) -> Option<TextEdit> {
     let root = doc.root_element()?;
     let spawns = doc.child_elements(root).find(|&c| doc.name(c) == Some("spawns"));
@@ -221,7 +222,17 @@ pub fn add_team_spawn(doc: &Document, team: &str, region: &str) -> Option<TextEd
         .into_iter()
         .flat_map(|s| doc.child_elements(s))
         .find(|&c| doc.name(c) == Some("spawn"))
-        .and_then(|s| doc.attr_value(s, "kit").map(|k| k.into_owned()));
+        .and_then(|s| doc.attr_value(s, "kit").map(|k| k.into_owned()))
+        .or_else(|| {
+            let kits: Vec<String> = doc
+                .child_elements(root)
+                .filter(|&c| doc.name(c) == Some("kits"))
+                .flat_map(|k| doc.child_elements(k))
+                .filter(|&c| doc.name(c) == Some("kit"))
+                .filter_map(|c| doc.attr_value(c, "id").map(|k| k.into_owned()))
+                .collect();
+            (kits.len() == 1).then(|| kits[0].clone())
+        });
     let kit = kit.map(|k| format!(" kit=\"{}\"", escape_attr(&k))).unwrap_or_default();
     let line = format!("<spawn team=\"{}\"{kit} region=\"{}\"/>", escape_attr(team), escape_attr(region));
     match spawns {
@@ -236,6 +247,13 @@ pub fn add_team_spawn(doc: &Document, team: &str, region: &str) -> Option<TextEd
 #[cfg(test)]
 mod composite_tests {
     use super::*;
+
+    #[test]
+    fn a_first_spawn_takes_the_only_kit() {
+        let doc = Document::parse("<map>\n    <kits>\n        <kit id=\"spawn-kit\"/>\n    </kits>\n    <spawns>\n    </spawns>\n</map>");
+        let out = crate::edit::apply_edits(&doc.text, &[add_team_spawn(&doc, "red-team", "red-spawn").unwrap()]);
+        assert!(out.contains("<spawn team=\"red-team\" kit=\"spawn-kit\" region=\"red-spawn\"/>"), "{out}");
+    }
 
     #[test]
     fn composites_list_their_members() {

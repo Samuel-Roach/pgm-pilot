@@ -63,6 +63,8 @@ pub struct LineInput {
     drag_from: Option<usize>,
     /// Monospaced text, for ids and coordinates.
     pub mono: bool,
+    /// Text centred in the box while it fits (coordinates in equal cells).
+    pub centered: bool,
     /// Says whether the text can be saved. Text it refuses isn't submitted:
     /// the field shakes and shows red (and on blur goes back to what was saved).
     pub validate: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
@@ -91,6 +93,7 @@ impl LineInput {
             blur_sub: None,
             drag_from: None,
             mono: false,
+            centered: false,
             validate: None,
             invalid: false,
             shakes: 0,
@@ -487,7 +490,7 @@ impl Render for LineInput {
             }));
         }
         self.had_focus = focused;
-        let edge = if self.invalid { color(crate::theme::ERR) } else if focused { color(crate::theme::ACCENT) } else { crate::theme::alpha(crate::theme::RAISED, 0.) };
+        let edge = if self.invalid { color(crate::theme::ERR) } else if focused { color(crate::theme::ACCENT) } else { color(crate::theme::HAIRLINE_STRONG) };
         let field = div()
             .key_context("LineInput")
             .track_focus(&self.focus_handle(cx))
@@ -594,6 +597,10 @@ impl Element for LineElement {
         // Shown from its start while not being typed in.
         if empty || !input.focus_handle.is_focused(window) {
             scroll = px(0.);
+        }
+        // Centred text is a negative scroll: hit-testing, the cursor and painting all follow.
+        if input.centered && line.width <= room {
+            scroll = -((room - line.width) / 2.);
         }
         let left = bounds.left() - scroll;
         let quad = if input.selected.is_empty() {

@@ -15,28 +15,30 @@ use crate::theme::{self, R, S1, S2, S3, S4, S5, chip, color, h1, label, mono};
 use crate::viewport::Tooltip;
 use crate::workspace::{Mode, Workspace};
 
+/// The popular gamemodes first (`POPULAR_GAMEMODES` of them), then the rest; each group alphabetical.
 const GAMEMODES: &[(&str, &str)] = &[
-    ("ctw", "Capture the Wool"),
-    ("dtm", "Destroy the Monument"),
-    ("dtc", "Destroy the Core"),
     ("ctf", "Capture the Flag"),
+    ("ctw", "Capture the Wool"),
+    ("dtc", "Destroy the Core"),
+    ("dtm", "Destroy the Monument"),
     ("koth", "King of the Hill"),
-    ("kotf", "King of the Flag"),
-    ("cp", "Control Points"),
     ("tdm", "Team Deathmatch"),
-    ("blitz", "Blitz"),
-    ("rage", "Rage"),
-    ("ffa", "Free for All"),
-    ("mixed", "Mixed"),
-    ("scorebox", "Scorebox"),
-    ("bridge", "Bridge"),
-    ("payload", "Payload"),
-    ("bedwars", "Bed Wars"),
-    ("sg", "Survival Games"),
-    ("skywars", "Skywars"),
-    ("infection", "Infection"),
     ("arcade", "Arcade"),
+    ("bedwars", "Bed Wars"),
+    ("blitz", "Blitz"),
+    ("bridge", "Bridge"),
+    ("cp", "Control Points"),
+    ("ffa", "Free for All"),
+    ("infection", "Infection"),
+    ("kotf", "King of the Flag"),
+    ("mixed", "Mixed"),
+    ("payload", "Payload"),
+    ("rage", "Rage"),
+    ("scorebox", "Scorebox"),
+    ("skywars", "Skywars"),
+    ("sg", "Survival Games"),
 ];
+const POPULAR_GAMEMODES: usize = 6;
 
 /// Below this width the XML panel floats over the forms instead of beside them.
 const DOCK_MIN: f32 = 1180.;
@@ -89,10 +91,11 @@ impl Workspace {
         self.field_label_w = if width < 560. { 112. } else { theme::LABEL_W };
         let lw = self.field_label_w;
         let current = self.meta_section.clone();
-        // Inputs for what each contributor did, made before the document is borrowed below.
+        // Inputs for what each person did (optional for authors too), made before the document is borrowed below.
         let contributors: Vec<(String, String)> = {
             let doc = editor.read(cx).doc();
-            model::meta(doc).contributors.iter().map(|a| (super::modules::path_of(doc, a.element), a.contribution.clone().unwrap_or_default())).collect()
+            let meta = model::meta(doc);
+            meta.authors.iter().chain(&meta.contributors).map(|a| (super::modules::path_of(doc, a.element), a.contribution.clone().unwrap_or_default())).collect()
         };
         let mut contribution_ins = std::collections::HashMap::new();
         for (path, value) in contributors {
@@ -106,7 +109,8 @@ impl Workspace {
             let meta = model::meta(doc);
             let index = FeatureIndex::build(doc);
             let nav_modules = modules_in(doc);
-            let absent: Vec<&'static schema::ModuleSpec> = schema::modules().iter().filter(|m| !nav_modules.iter().any(|n| n.tag == m.tag)).collect();
+            // Hills are control points by another name: only Control points is offered.
+            let absent: Vec<&'static schema::ModuleSpec> = schema::modules().iter().filter(|m| m.tag != "hills" && !nav_modules.iter().any(|n| n.tag == m.tag || (m.tag == "control-points" && n.tag == "hills"))).collect();
             let team_count = self.team_inputs.len();
 
             // Map info.
@@ -142,9 +146,11 @@ impl Workspace {
                     .shadow_lg()
                     .flex()
                     .flex_wrap()
-                    .children(GAMEMODES.iter().map(|&(id, name)| {
+                    .children(GAMEMODES.iter().enumerate().flat_map(|(i, &(id, name))| {
                         let on = current_gm.iter().any(|g| g == id);
-                        div()
+                        // A hairline between the popular gamemodes and the rest.
+                        let rule = (i == POPULAR_GAMEMODES).then(|| div().w_full().my(px(4.)).h(px(1.)).bg(color(theme::HAIRLINE)).into_any_element());
+                        let item = div()
                             .id(id)
                             .w(px(214.))
                             .flex()
@@ -157,7 +163,8 @@ impl Workspace {
                             .hover(|s| s.bg(color(theme::RAISED_2)))
                             .child(div().w(px(14.)).child(if on { icon("check", 14.).text_color(color(theme::ACCENT)).into_any_element() } else { div().into_any_element() }))
                             .child(name)
-                            .on_click(cx.listener(move |this, _, _, cx| this.edit_doc(cx, |doc| model::set_gamemode(doc, id).into_iter().collect())))
+                            .on_click(cx.listener(move |this, _, _, cx| this.edit_doc(cx, |doc| model::set_gamemode(doc, id).into_iter().collect())));
+                        rule.into_iter().chain(std::iter::once(item.into_any_element()))
                     }));
                 let menu = menu.when(gm_open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
                 gm = gm.child(motion::dropdown(menu, format!("gm-{}", self.seq), gm_open, theme::CONTROL_H + 4.));
@@ -192,6 +199,11 @@ impl Workspace {
                 let name = a.name.clone().or_else(|| a.uuid.as_ref().and_then(|u| self.author_names.get(u).cloned())).unwrap_or_else(|| "Unknown player".into());
                 let el = a.element;
                 let has_uuid = a.uuid.is_some();
+                // Their face, once it's loaded; the outline icon until then, or with no skin.
+                let head: AnyElement = match a.uuid.as_ref().and_then(|u| self.author_heads.get(&u.trim().to_ascii_lowercase()).cloned().flatten()) {
+                    Some(img) => div().size(px(20.)).flex_none().rounded(px(3.)).overflow_hidden().child(gpui::img(img).size(px(20.))).into_any_element(),
+                    None => div().size(px(20.)).flex_none().flex().items_center().justify_center().child(icon("user", 16.).text_color(color(theme::INK_3))).into_any_element(),
+                };
                 // The role is a two-way switch: click to move the person to the other list.
                 let person = a.clone();
                 let mut role = div().id(("role", i)).flex().p(px(2.)).gap(px(2.)).rounded(px(R)).bg(color(theme::RAISED));
@@ -215,7 +227,7 @@ impl Workspace {
                     .gap_x(px(S3))
                     .py(px(S1))
                     .min_h(px(40.))
-                    .child(icon("user", 16.).text_color(color(theme::INK_3)))
+                    .child(head)
                     .child(div().flex_1().min_w(px(80.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
                     // Fixed columns, so the role switch never moves; narrow windows drop
                     // the note column and let the switch wrap under the name.
@@ -447,7 +459,7 @@ impl Workspace {
         };
 
         // The section list.
-        let nav_item = |id: String, text: String, count: Option<usize>, i: usize, cx: &mut Context<Self>| {
+        let nav_item = |id: String, text: String, ic: &'static str, count: Option<usize>, i: usize, cx: &mut Context<Self>| {
             let on = current == id;
             let target = id.clone();
             let item = div()
@@ -463,10 +475,13 @@ impl Workspace {
                 .when(on, |d| d.bg(color(theme::RAISED_2)).text_color(color(theme::INK)))
                 .when(!on, |d| d.text_color(color(theme::INK_2)).hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK))))
                 .active(|s| s.opacity(0.8))
+                .gap(px(10.))
+                .child(icon(ic, 16.).text_color(color(if on { theme::INK } else { theme::INK_2 })))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(text))
                 .when_some(count, |d, n| d.child(div().font_family(theme::MONO).text_size(px(11.)).text_color(color(theme::INK_3)).child(n.to_string())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.meta_section = target.clone();
+                    this.scroll_hold = None;
                     this.module_popup = None;
                     this.seq += 1;
                     cx.notify();
@@ -481,12 +496,6 @@ impl Workspace {
                     cx.notify();
                 }))
                 .tooltip(|_, cx| cx.new(|_| Tooltip("Right-click for more".into())).into())
-            } else {
-                item
-            };
-            // The selected item's marker slides in from the left edge.
-            let item = if on {
-                item.child(div().absolute().left(px(-S2)).top(px(8.)).h(px(14.)).w(px(2.)).rounded_full().bg(color(theme::ACCENT)).with_animation(SharedString::from(format!("mark-{id}")), Animation::new(Duration::from_millis(motion::ENTER_MS)).with_easing(motion::ease_out), |d, t| d.opacity(t).h(px(14. * t)).top(px(8. + 7. * (1. - t)))))
             } else {
                 item
             };
@@ -506,11 +515,35 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(heading("Map"))
-            .child(nav_item("info".into(), "Map info".into(), None, 0, cx))
-            .child(nav_item("teams".into(), "Teams".into(), Some(team_count), 1, cx))
-            .child(heading("Modules"));
-        for (i, m) in nav_modules.iter().enumerate() {
-            left = left.child(nav_item(m.tag.clone(), m.label.clone(), Some(m.count), i + 2, cx));
+            .child(nav_item("info".into(), "Map info".into(), "m-info", None, 0, cx))
+            .child(nav_item("teams".into(), "Teams".into(), "m-teams", Some(team_count), 1, cx))
+            ;
+        // Modules under their groups (Players, Objectives…), each group in the map's order;
+        // ones PGM Pilot doesn't know come last.
+        let groups = [schema::Group::Players, schema::Group::Objectives, schema::Group::Rules, schema::Group::Items, schema::Group::World];
+        let group_of = |tag: &str| schema::module(tag).map(|m| m.group);
+        let mut i = 2;
+        // Regions are what most other modules point at, so they sit up with the map itself.
+        if let Some(m) = nav_modules.iter().find(|m| m.tag == "regions") {
+            left = left.child(nav_item(m.tag.clone(), m.label.clone(), crate::icons::module_icon(&m.tag), (m.count > 0).then_some(m.count), i, cx));
+            i += 1;
+        }
+        for g in groups.iter().map(|g| Some(*g)).chain([None]) {
+            let in_group: Vec<&crate::panels::modules::ModuleEntry> = nav_modules.iter().filter(|m| m.tag != "regions").filter(|m| match g {
+                Some(g) => group_of(&m.tag).is_some_and(|mg| mg.label() == g.label()),
+                None => group_of(&m.tag).is_none(),
+            }).collect();
+            if in_group.is_empty() {
+                continue;
+            }
+            left = left.child(heading(g.map(|g| g.label()).unwrap_or("Other")));
+            for m in in_group {
+                left = left.child(nav_item(m.tag.clone(), m.label.clone(), crate::icons::module_icon(&m.tag), (m.count > 0).then_some(m.count), i, cx));
+                i += 1;
+            }
+        }
+        if nav_modules.iter().all(|m| m.tag == "regions") {
+            left = left.child(heading("Modules"));
         }
         // Adding a module: one menu instead of a long list.
         let add_open = self.module_popup.as_deref() == Some("add-module");
@@ -537,6 +570,7 @@ impl Workspace {
                 .w(px(280.))
                 .max_h(px(420.))
                 .overflow_y_scroll()
+                .track_scroll(&self.menu_scroll)
                 .py(px(theme::S1))
                 .rounded(px(R))
                 .bg(color(theme::RAISED))
@@ -562,6 +596,8 @@ impl Workspace {
                         .px(px(S3))
                         .cursor_pointer()
                         .hover(|s| s.bg(color(theme::RAISED_2)))
+                        .gap(px(10.))
+                        .child(icon(crate::icons::module_icon(tag), 16.).text_color(color(theme::INK_2)))
                         .child(m.label)
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
                         .on_click(cx.listener(move |this, _, _, cx| this.add_module(tag, cx))),
@@ -604,18 +640,32 @@ impl Workspace {
                 this.toggle_popup("nav", cx);
             }))
         });
+        // The held height only ever shrinks: to the bottom of the view as it scrolls up.
+        if let Some(h) = self.scroll_hold {
+            let bottom = f32::from(-self.meta_scroll.offset().y) + f32::from(self.meta_scroll.bounds().size.height);
+            self.scroll_hold = (bottom > 0.).then(|| h.min(bottom));
+        }
+        let hold = self.scroll_hold;
         let main = div()
             .id("meta-main")
             .track_scroll(&self.meta_scroll)
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if this.scroll_hold.is_some() {
+                    cx.notify();
+                }
+            }))
             .relative()
             .flex_1()
             .min_w(px(0.))
             .h_full()
             .overflow_y_scroll()
             .child(
+                // The page fills the space beside the sidebar, so wide content
+                // (an inventory with its slot details) has room.
                 div()
                     .relative()
-                    .max_w(px(880.))
+                    .w_full()
+                    .when_some(hold, |d, h| d.min_h(px(h)))
                     .px(px(if narrow { S4 } else { 40. }))
                     .py(px(if narrow { S4 } else { 32. }))
                     .flex()

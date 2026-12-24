@@ -8,6 +8,9 @@
 <authors>
     <author uuid="00000000-0000-0000-0000-000000000000"/>
 </authors>
+<contributors>
+    <contributor uuid="b03360db-b8cd-49de-8ba1-b7920c2238a9" contribution="PGM Pilot development"/> <!-- Obelistics -->
+</contributors>
 <teams>
     <team id="red-team" color="dark red" max="12" max-overfill="16">Red</team>
     <team id="blue-team" color="blue" max="12" max-overfill="16">Blue</team>
@@ -26,42 +29,14 @@
     </kit>
 </kits>
 <spawns>
-    <spawn team="red-team" kit="spawn-kit" yaw="-90">
-        <regions>
-            <point>-50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <spawn team="blue-team" kit="spawn-kit" yaw="90">
-        <regions>
-            <point>50.5,64,0.5</point>
-        </regions>
-    </spawn>
-    <default yaw="0">
-        <regions>
-            <point>0.5,80,0.5</point>
-        </regions>
-    </default>
 </spawns>
 <filters>
     <team id="only-red">red-team</team>
     <team id="only-blue">blue-team</team>
 </filters>
 <regions>
-    <union id="spawns">
-        <cuboid id="red-spawn" min="-55,60,-5" max="-44,72,6"/>
-        <cuboid id="blue-spawn" min="45,60,-5" max="56,72,6"/>
-    </union>
-    <cuboid id="red-end-zone" min="-56,63,-6" max="-43,70,7"/>
-    <cuboid id="blue-end-zone" min="44,63,-6" max="57,70,7"/>
 </regions>
 <flags>
-    <flag id="ball" name="Ball" color="white">
-        <post respawn-time="5s">0.5,64,0.5</post>
-    </flag>
-    <flags points="1">
-        <net region="blue-end-zone" flag="ball" capture-filter="only-red"/>
-        <net region="red-end-zone" flag="ball" capture-filter="only-blue"/>
-    </flags>
 </flags>
 <score>
     <limit>5</limit>

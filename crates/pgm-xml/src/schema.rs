@@ -235,9 +235,11 @@ static MODULES: &[ModuleSpec] = &[
     },
     ModuleSpec {
         tag: "hills",
-        label: "Hills",
+        // `<hills>` is PGM's other name for `<control-points>`: same element, same
+        // settings. It shows under the one name, and new maps get `<control-points>`.
+        label: "Control points",
         group: Group::Objectives,
-        about: "King of the Hill: control points that score while held.",
+        about: "Hold areas to own them; owners score over time. This map writes them as hills, which PGM reads the same way.",
         fields: &[],
         text: None,
         children: &["hill"],
@@ -1173,6 +1175,12 @@ const NO_SHARED: &[&str] = &["filters", "regions", "modes"];
 /// PGM reads an attribute missing on an element from its parents, so
 /// `<control-points permanent="true">` sets it for every point. Options that
 /// only make sense per element (ids, names, places) are left out.
+/// Fields a form shows even before they're set, because nearly every map sets
+/// them: a spawn's kit and a region rule's message.
+pub fn shown_unset(element: &str, field: &str) -> bool {
+    matches!((element, field), ("spawn" | "spawns", "kit") | ("apply", "message"))
+}
+
 pub fn module_fields(tag: &str) -> &'static [Field] {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};

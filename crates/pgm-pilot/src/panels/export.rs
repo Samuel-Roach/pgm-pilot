@@ -140,7 +140,19 @@ impl Workspace {
             .active(|s| s.opacity(0.85))
             .child(icon("folder-plain", 14.).text_color(color(theme::INK_2)))
             .child(mono(shown).flex_1().min_w(px(0.)).text_size(px(12.)).overflow_hidden().whitespace_nowrap().text_ellipsis())
-            .child(div().flex_none().text_size(px(12.)).text_color(color(theme::INK_3)).child("Change…"))
+            .child(
+                div()
+                    .id("export-dest-change")
+                    .size(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(color(theme::HAIRLINE_STRONG)))
+                    .child(icon("pencil", 14.).text_color(color(theme::INK_2)))
+                    .tooltip(|_, cx| cx.new(|_| Tooltip("Change folder".into())).into()),
+            )
             .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
             .on_click(cx.listener(|this, _, w, cx| this.choose_export_dest(w, cx)))
     }

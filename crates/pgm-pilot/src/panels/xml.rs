@@ -5,7 +5,7 @@ use pgm_xml::model;
 use pgm_xml::pgm::{self, FeatureIndex};
 
 use crate::icons::icon;
-use crate::templates::TEMPLATES;
+use crate::templates::{POPULAR, TEMPLATES};
 use crate::motion;
 use crate::theme::{self, S2, S3, S4, S5, color, h1, h2, label, mono, plural};
 use crate::viewport::Tooltip;
@@ -15,7 +15,7 @@ pub const LATEST_PROTO: &str = "1.5.1";
 
 impl Workspace {
     fn render_template_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = TEMPLATES.iter().enumerate().map(|(i, t)| {
+        let mut rows = TEMPLATES.iter().enumerate().map(|(i, t)| {
             motion::stagger(
                 div()
                     .id(("template", i))
@@ -36,6 +36,7 @@ impl Workspace {
                 i,
             )
         });
+        let popular: Vec<_> = rows.by_ref().take(POPULAR).collect();
         div()
             .id("templates")
             .size_full()
@@ -46,8 +47,10 @@ impl Workspace {
             .flex_col()
             .gap(px(S2))
             .child(h1("Start from a gamemode"))
-            .child(label("Each template is valid on its own. Replace its placeholder regions by drawing in 3D."))
-            .child(div().pt(px(S4)).flex().flex_wrap().gap_x(px(S5)).children(rows))
+            .child(label("Each template has the modules its gamemode usually uses, with no areas filled in. Draw spawns and objectives in 3D."))
+            .child(div().pt(px(S4)).flex().flex_wrap().gap_x(px(S5)).children(popular))
+            .child(div().pt(px(S5)).child(h2("Other gamemodes")))
+            .child(div().pt(px(S2)).flex().flex_wrap().gap_x(px(S5)).children(rows))
             .into_any_element()
     }
 

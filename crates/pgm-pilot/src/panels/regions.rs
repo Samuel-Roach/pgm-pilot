@@ -499,8 +499,7 @@ impl Workspace {
                 .child(child)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dock = t;
-                    this.dock_collapsed = false;
-                    cx.notify();
+                    this.set_dock_collapsed(false, cx);
                 }))
         };
         let n = problems.len();
@@ -539,8 +538,8 @@ impl Workspace {
                     }))
                     .tooltip(move |_, cx| cx.new(|_| Tooltip(if collapsed { "Show panel".into() } else { "Hide panel".into() })).into())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.dock_collapsed = !this.dock_collapsed;
-                        cx.notify();
+                        let c = !this.dock_collapsed;
+                        this.set_dock_collapsed(c, cx);
                     })),
             );
         if collapsed {
@@ -710,8 +709,15 @@ impl Workspace {
         if let Some(s) = shape {
             let fields = &self.bound_inputs;
             let row = |name: &'static str, cells: Vec<gpui::AnyElement>| {
-                // Coordinates share the value column in equal cells.
-                theme::labelled(name, theme::PANEL_LABEL_W, div().flex_1().flex().gap(px(6.)).children(cells.into_iter().map(|c| div().flex_1().min_w(px(0.)).child(c))))
+                // Coordinates share the whole value column in equal cells, out to the
+                // panel's edge (no remove slot: a shape's bounds can't be unset).
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::S3))
+                    .min_h(px(theme::CONTROL_H + 4.))
+                    .child(theme::field_label(name, theme::PANEL_LABEL_W))
+                    .child(div().flex_1().min_w(px(0.)).flex().gap(px(6.)).children(cells.into_iter().map(|c| div().flex_1().min_w(px(0.)).child(c))))
             };
             let f = |i: usize| fields[i].clone().into_any_element();
             let rows: Vec<gpui::Div> = match s.shape {
@@ -886,6 +892,7 @@ impl Workspace {
             .w(px(240.))
             .max_h(px(280.))
             .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
             .when(empty, |d| d.child(div().px(px(theme::S3)).py(px(6.)).child(label("No other regions"))))
             .children(list)
             .when(open, |d| d.on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popup(cx))));
@@ -1055,9 +1062,9 @@ impl Workspace {
 
         let Some(id) = id else { return out };
 
-        // Rules that apply filters in this region.
+        // Rules that apply filters in this region, as a ledger: one row each, "+ Rule" last.
         let n = rules.len();
-        let mut rule_list = div().flex().flex_col().gap(px(theme::S3));
+        let mut rule_list = theme::ledger();
         for (i, row) in rules.iter().enumerate() {
             let path = row.path.clone();
             let g = SharedString::from(format!("rule-{i}"));
@@ -1065,27 +1072,65 @@ impl Workspace {
             let mut row = row.clone();
             row.attrs.retain(|(n, _)| n != "region");
             row.unset.retain(|f| f.name != "region");
-            let saved = (self.field_label_w, self.field_indent);
-            (self.field_label_w, self.field_indent) = (theme::PANEL_LABEL_W, 0.);
-            let fields = self.render_fields(&row, &ids, window, cx);
-            (self.field_label_w, self.field_indent) = saved;
-            rule_list = rule_list.child(
-                div()
-                    .group(g.clone())
-                    .flex()
-                    .flex_col()
-                    .when(i > 0, |d| d.pt(px(theme::S3)).border_t_1().border_color(color(theme::HAIRLINE)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(div().flex_1().text_size(px(12.)).text_color(color(theme::INK_3)).child(format!("Rule {}", i + 1)))
-                            .child(div().opacity(0.).group_hover(g, |s| s.opacity(1.)).child(theme::danger_icon_button(("rm-rule", i), "trash").tooltip(|_, cx| cx.new(|_| Tooltip("Remove rule".into())).into()).on_click(cx.listener(move |this, _, _, cx| this.remove_module_element(&path, cx))))),
-                    )
-                    .child(fields),
-            );
+            let open = (n == 1) != self.module_toggled.contains(&path);
+            let (what, value) = row.attrs.iter().find(|(a, _)| a != "message").map(|(a, v)| (theme::sentence(a), v.trim().to_string())).unwrap_or_else(|| ("Rule".into(), String::new()));
+            let toggle = path.clone();
+            let header = div()
+                .id(("rule-row", i))
+                .group(g.clone())
+                .flex()
+                .items_center()
+                .gap(px(theme::S2))
+                .h(px(40.))
+                .pl(px(theme::LEDGER_PAD))
+                .pr(px(theme::S1))
+                .cursor_pointer()
+                .when(open, |d| d.bg(color(theme::SURFACE)))
+                .when(!open, |d| d.hover(|s| s.bg(color(theme::SURFACE))))
+                .child(div().flex_none().font_weight(gpui::FontWeight::MEDIUM).child(what))
+                .child(mono(if value.is_empty() { "—".to_string() } else { value }).flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(color(theme::INK_2)))
+                .child(self.row_menu(&path, row.offset, g, cx))
+                .child(div().w(px(24.)).flex_none().flex().justify_center().child(motion::chevron(SharedString::from(format!("chev-rule-{path}-{open}")), open, color(theme::INK_3))))
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let k = format!("rowmenu-{path}");
+                    cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.module_popup = Some(k.clone());
+                        this.popup_exit = None;
+                        cx.notify();
+                    })
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&toggle, open, cx)));
+            let mut item = div().flex().flex_col().when(i > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE))).child(header);
+            if open {
+                let saved = (self.field_label_w, self.field_indent);
+                (self.field_label_w, self.field_indent) = (theme::PANEL_LABEL_W, 0.);
+                let fields = self.render_fields(&row, &ids, window, cx);
+                (self.field_label_w, self.field_indent) = saved;
+                let closing = false;
+                item = item.child(self.fold(&path, div().bg(color(theme::SURFACE)).px(px(theme::LEDGER_PAD)).pb(px(theme::S3)).child(fields), closing));
+            } else if self.rows_closing.contains(&path) {
+                let saved = (self.field_label_w, self.field_indent);
+                (self.field_label_w, self.field_indent) = (theme::PANEL_LABEL_W, 0.);
+                let fields = self.render_fields(&row, &ids, window, cx);
+                (self.field_label_w, self.field_indent) = saved;
+                item = item.child(self.fold(&path, div().bg(color(theme::SURFACE)).px(px(theme::LEDGER_PAD)).pb(px(theme::S3)).child(fields), true));
+            }
+            rule_list = rule_list.child(item);
         }
         let rid = id.clone();
+        rule_list = rule_list.child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .min_h(px(40.))
+                .px(px(theme::S2))
+                .bg(color(theme::BG))
+                .when(n > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE)))
+                .child(theme::add_button("add-rule", "Rule").flex_1().on_click(cx.listener(|this, _, _, cx| this.toggle_popup("add-rule", cx))))
+                .children(self.rule_menu(&rid, cx)),
+        );
         out.push(
             div()
                 .flex()
@@ -1101,9 +1146,7 @@ impl Workspace {
                         .child(div().child(icon("info", 14.).text_color(color(theme::INK_3))))
                         .tooltip(|_, cx| cx.new(|_| Tooltip("Filters applied in this region: who may enter or leave, build or break, and kits or messages on entry.".into())).into()),
                 )
-                .when(n == 0, |d| d.child(label("No filters apply here")))
                 .child(rule_list)
-                .child(div().relative().flex().child(theme::quiet_button("add-rule", "plus", "Rule").on_click(cx.listener(|this, _, _, cx| this.toggle_popup("add-rule", cx)))).children(self.rule_menu(&rid, cx)))
                 .into_any_element(),
         );
 
