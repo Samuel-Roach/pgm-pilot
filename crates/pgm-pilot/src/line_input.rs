@@ -516,6 +516,11 @@ impl Render for LineInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            // The Edit menu sends the editor's actions; a focused text box answers them too.
+            .on_action(cx.listener(|this, _: &crate::editor::Copy, w, cx| this.copy(&InputCopy, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::editor::Cut, w, cx| this.cut(&InputCut, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::editor::Paste, w, cx| this.paste(&InputPaste, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::editor::SelectAll, w, cx| this.select_all(&InputSelectAll, w, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drag_from = None))

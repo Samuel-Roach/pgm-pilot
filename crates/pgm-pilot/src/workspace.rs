@@ -34,7 +34,7 @@ use crate::viewport::mesh::{TerrainMesh, build_terrain};
 use crate::viewport::{DrawTool, Look, Viewport, ViewportEvent};
 use crate::{mojang, recent};
 
-actions!(pilot, [OpenWorld, SaveMap, CloseWorld, ShowPrune, ShowRegions, ShowMeta, ShowXml, ShowExport]);
+actions!(pilot, [OpenWorld, SaveMap, SaveMapAs, CloseWorld, ShowPrune, ShowRegions, ShowMeta, ShowXml, ShowExport]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -469,6 +469,7 @@ impl Workspace {
     pub fn forget_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
         recent::remove(path);
         self.recent = recent::load();
+        crate::menus::install(cx);
         cx.notify();
     }
 
@@ -540,6 +541,7 @@ impl Workspace {
     ) {
         recent::push(&world);
         self.recent = recent::load();
+        crate::menus::install(cx);
         let top = Arc::new(top);
         let voxels = Arc::new(voxels);
         let failures = top.failures.len();
@@ -669,6 +671,66 @@ impl Workspace {
             }
             Err(e) => (format!("Couldn't save map.xml: {e}"), true),
         });
+        cx.notify();
+    }
+
+    /// File › Save As: copies the world, with the map.xml as it is now, to a new
+    /// folder, and carries on editing the copy. The original is left as it was saved.
+    pub fn save_as(&mut self, _: &SaveMapAs, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(p), Some(editor)) = (self.project(), self.editor()) else {
+            self.message = Some(("Open a world first; Save As copies it to a new folder.".into(), true));
+            return cx.notify();
+        };
+        let world = p.world.clone();
+        let xml_name = p.xml_path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "map.xml".into());
+        let text = editor.read(cx).text().to_string();
+        let dir = world.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = format!("{} copy", world.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let dest = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = dest.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.message = Some((format!("Copying the world to {}…", dest.display()), false));
+                cx.notify();
+            });
+            let (from, to) = (world.clone(), dest.clone());
+            let copied = cx.background_spawn(async move { copy_world(&from, &to, &xml_name, &text) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match copied {
+                Ok(()) => {
+                    this.open_world(dest.clone(), false, window, cx);
+                    this.message = Some((format!("Saved a copy as {}. You're editing the copy; the original is unchanged.", dest.display()), false));
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.message = Some((format!("Couldn't save a copy: {e}"), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Help › Add to This Map: adds a common setup in one step (⌘Z undoes it all)
+    /// and shows the page it lives on.
+    pub fn add_recipe(&mut self, a: &crate::menus::AddRecipe, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recipe) = pgm_xml::recipes::RECIPES.iter().find(|r| r.id == a.id) else { return };
+        let Some(editor) = self.editor() else {
+            self.message = Some(("Open a world with a map.xml first.".into(), true));
+            return cx.notify();
+        };
+        let old = editor.read(cx).text().to_string();
+        let added = pgm_xml::recipes::apply(&old, recipe.id);
+        if let Some(new) = &added {
+            let edit = pgm_xml::recipes::diff_edit(&old, new);
+            self.edit_doc(cx, |_| vec![edit]);
+        }
+        self.message = Some(match added {
+            Some(_) => (format!("{}. ⌘Z undoes it.", recipe.done), false),
+            None => (format!("This map already has that: {}.", recipe.done.to_lowercase()), false),
+        });
+        self.meta_section = recipe.section.to_string();
+        self.scroll_hold = None;
+        self.set_mode(Mode::Meta, window, cx);
         cx.notify();
     }
 
@@ -1841,6 +1903,8 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::add_recipe))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(|this, _: &ShowPrune, w, cx| this.set_mode(Mode::Prune, w, cx)))
@@ -1918,5 +1982,60 @@ mod tests {
             assert_eq!(rebuilt, s);
         }
         assert_eq!(with_bound(shapes[0], 4, 9.), Shape::Cuboid { min: [0., 1., 2.], max: [3., 9., 5.] });
+    }
+}
+
+/// Copies a world folder to `to` (which must be new or empty), writing `xml`
+/// as its map.xml. The lock file of a world open in Minecraft is left behind.
+fn copy_world(from: &Path, to: &Path, xml_name: &std::ffi::OsStr, xml: &str) -> std::io::Result<()> {
+    if to.starts_with(from) {
+        return Err(std::io::Error::other("choose a folder outside the world itself"));
+    }
+    if to.exists() && std::fs::read_dir(to)?.next().is_some() {
+        return Err(std::io::Error::other(format!("{} already has files in it; choose a new name", to.display())));
+    }
+    fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "session.lock" {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                copy_dir(&entry.path(), &to.join(&name))?;
+            } else if ty.is_file() {
+                std::fs::copy(entry.path(), to.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir(from, to)?;
+    std::fs::write(to.join(xml_name), xml)
+}
+
+#[cfg(test)]
+mod save_as_tests {
+    use super::copy_world;
+
+    #[test]
+    fn a_copy_has_the_new_map_and_leaves_the_original() {
+        let base = std::env::temp_dir().join(format!("pgm-pilot-save-as-{}", std::process::id()));
+        let (from, to) = (base.join("world"), base.join("world copy"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(from.join("region")).unwrap();
+        std::fs::write(from.join("map.xml"), "old").unwrap();
+        std::fs::write(from.join("region/r.0.0.mca"), "chunks").unwrap();
+        std::fs::write(from.join("session.lock"), "lock").unwrap();
+        copy_world(&from, &to, "map.xml".as_ref(), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("map.xml")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("region/r.0.0.mca")).unwrap(), "chunks");
+        assert!(!to.join("session.lock").exists());
+        assert_eq!(std::fs::read_to_string(from.join("map.xml")).unwrap(), "old");
+        // Never over a folder that has things in it, or inside the world.
+        assert!(copy_world(&from, &to, "map.xml".as_ref(), "x").is_err());
+        assert!(copy_world(&from, &from.join("inner"), "map.xml".as_ref(), "x").is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

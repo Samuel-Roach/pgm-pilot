@@ -7,6 +7,7 @@ mod icons;
 mod line_input;
 mod map_view;
 mod motion;
+mod menus;
 mod mojang;
 mod ui_prefs;
 mod panels;
@@ -97,6 +98,7 @@ fn main() {
             KeyBinding::new("cmd-backspace", InputDeleteToStart, li),
             KeyBinding::new("cmd-o", OpenWorld, None),
             KeyBinding::new("cmd-s", SaveMap, None),
+            KeyBinding::new("cmd-shift-s", workspace::SaveMapAs, None),
             KeyBinding::new("cmd-w", CloseWorld, None),
             KeyBinding::new("cmd-t", shell::NewTab, None),
             KeyBinding::new("ctrl-tab", shell::NextTab, None),
@@ -114,6 +116,8 @@ fn main() {
         ]);
         // The window handles ⌘Q itself, to ask about unsaved maps; this catches it when no window has focus.
         cx.on_action(|_: &Quit, cx| cx.quit());
+        menus::register(cx);
+        menus::install(cx);
         // PGM_PILOT_SIZE=375x800 opens the window at another size, for checking layouts.
         let (w, h) = std::env::var("PGM_PILOT_SIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1500., 940.));
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
@@ -151,3 +155,16 @@ fn set_dock_icon() {
 
 #[cfg(not(target_os = "macos"))]
 fn set_dock_icon() {}
+
+/// macOS puts a search field in whichever menu it takes for Help (any menu titled
+/// "Help"). A stand-in Help menu that's never shown takes it instead.
+#[cfg(target_os = "macos")]
+pub fn hide_help_search() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let stand_in = objc2_app_kit::NSMenu::new(mtm);
+    app.setHelpMenu(Some(&stand_in));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_help_search() {}

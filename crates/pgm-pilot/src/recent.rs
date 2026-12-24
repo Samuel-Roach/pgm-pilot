@@ -18,6 +18,11 @@ pub fn push(path: &Path) {
     save(&list);
 }
 
+/// Empties the list (File › Open Recent › Clear Menu). The worlds are left alone.
+pub fn clear() {
+    save(&[]);
+}
+
 /// Takes a world off the list. The world itself is left alone.
 pub fn remove(path: &Path) {
     let mut list = load();

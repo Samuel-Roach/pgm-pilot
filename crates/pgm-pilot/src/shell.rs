@@ -117,6 +117,20 @@ impl Shell {
         self.activate(i, window, cx);
     }
 
+    /// File › Open Recent: a world opened before opens straight away (its own tab
+    /// if it's open, else the empty tab or a new one), without the check first.
+    fn open_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(j) = self.tab_of(&path, cx, None) {
+            return self.activate(j, window, cx);
+        }
+        let i = if self.tabs[self.active].ws.read(cx).world().is_none() { self.active } else { self.push(None, window, cx) };
+        self.activate(i, window, cx);
+        // Opening asks this shell whether the world is open elsewhere, so it runs
+        // once this update is over.
+        let ws = self.tabs[i].ws.clone();
+        window.defer(cx, move |window, cx| ws.update(cx, |w, cx| w.open_world(path, false, window, cx)));
+    }
+
     fn open(&mut self, _: &OpenWorld, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Choose world".into()) });
         cx.spawn_in(window, async move |this, cx| {
@@ -334,6 +348,7 @@ impl Render for Shell {
             .font_family(theme::SANS)
             .key_context("Shell")
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(|this, a: &crate::menus::OpenRecent, w, cx| this.open_recent(a.path.clone(), w, cx)))
             .on_action(cx.listener(|this, _: &CloseWorld, w, cx| this.close_tab(this.tabs[this.active].id, w, cx)))
             .on_action(cx.listener(|this, _: &NewTab, w, cx| this.new_tab(w, cx)))
             .on_action(cx.listener(|this, _: &crate::Quit, w, cx| this.quit(w, cx)))
