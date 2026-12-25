@@ -431,6 +431,8 @@ impl Workspace {
                 .flex_col()
                 .gap(px(theme::S4))
                 .shadow_lg()
+                // It reaches over the mode bar: hovering it mustn't show the tabs' tooltips.
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if std::mem::take(&mut this.layers_button_down) {
