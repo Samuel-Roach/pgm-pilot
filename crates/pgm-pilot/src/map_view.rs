@@ -46,6 +46,41 @@ struct Drag {
     pan: bool,
     /// In prune mode: whether this drag keeps or removes chunks.
     paint: Option<bool>,
+    /// In prune mode with the lasso: the loop drawn so far, in world blocks.
+    lasso: Option<(Vec<(f64, f64)>, LassoMode)>,
+}
+
+/// What a finished lasso does, as in an image editor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LassoMode {
+    /// Keep only the chunks inside.
+    Replace,
+    /// ⇧: keep the chunks inside as well.
+    Add,
+    /// ⌥: delete the chunks inside.
+    Subtract,
+}
+
+/// Whether a point is inside a closed loop (even-odd rule).
+fn inside(poly: &[(f64, f64)], (x, z): (f64, f64)) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().wrapping_sub(1);
+    for i in 0..poly.len() {
+        let ((xi, zi), (xj, zj)) = (poly[i], poly[j]);
+        if (zi > z) != (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// The chunks whose centres a loop encloses, among `chunks`.
+pub fn chunks_in_loop<'a>(poly: &[(f64, f64)], chunks: impl Iterator<Item = &'a (i32, i32)>) -> HashSet<(i32, i32)> {
+    if poly.len() < 3 {
+        return HashSet::new();
+    }
+    chunks.filter(|&&(x, z)| inside(poly, (x as f64 * 16. + 8., z as f64 * 16. + 8.))).copied().collect()
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -67,6 +102,8 @@ pub struct MapView {
     zoom: f64,
     pub mode: ViewMode,
     pub tool: Tool,
+    /// In prune mode: draw loops instead of painting chunks.
+    pub lasso: bool,
     shapes: Vec<MapShape>,
     team_colors: HashMap<String, [u8; 3]>,
     pub selected: Option<NodeId>,
@@ -104,6 +141,7 @@ impl MapView {
             zoom: 2.,
             mode: ViewMode::Surface,
             tool: Tool::Select,
+            lasso: false,
             labels: (true, false),
             shapes: Vec::new(),
             team_colors: HashMap::new(),
@@ -305,8 +343,14 @@ impl MapView {
 
     fn on_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let pan = e.button != MouseButton::Left || self.tool == Tool::Select;
+        if !pan && self.lasso {
+            let mode = if e.modifiers.alt { LassoMode::Subtract } else if e.modifiers.shift { LassoMode::Add } else { LassoMode::Replace };
+            let start = self.bounds.map(|b| vec![self.to_world(b, e.position)]).unwrap_or_default();
+            self.drag = Some(Drag { last: e.position, moved: false, pan, paint: None, lasso: Some((start, mode)) });
+            return;
+        }
         let paint = (!pan).then(|| self.bounds.map(|b| !self.keep.contains(&self.chunk_at(b, e.position)))).flatten();
-        self.drag = Some(Drag { last: e.position, moved: false, pan, paint });
+        self.drag = Some(Drag { last: e.position, moved: false, pan, paint, lasso: None });
         if paint.is_some() {
             self.paint_chunk(e.position, cx);
         }
@@ -320,6 +364,16 @@ impl MapView {
             self.drag = None;
         }
         let zoom = self.zoom;
+        let world = self.bounds.map(|b| self.to_world(b, e.position));
+        if let Some(Drag { lasso: Some((points, _)), last, moved, .. }) = &mut self.drag {
+            let delta = e.position - *last;
+            if let (Some(w), true) = (world, f32::from(delta.x).abs() + f32::from(delta.y).abs() > 3.) {
+                points.push(w);
+                *last = e.position;
+                *moved = true;
+            }
+            return cx.notify();
+        }
         if let Some(drag) = &mut self.drag {
             let delta = e.position - drag.last;
             if f32::from(delta.x).abs() + f32::from(delta.y).abs() > 2. || drag.moved {
@@ -338,6 +392,16 @@ impl MapView {
 
     fn on_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag.take() {
+            if let Some((points, mode)) = drag.lasso {
+                let inside = chunks_in_loop(&points, self.top.chunks.keys());
+                match mode {
+                    LassoMode::Replace if points.len() >= 3 => self.keep = inside,
+                    LassoMode::Add => self.keep.extend(inside),
+                    LassoMode::Subtract => self.keep.retain(|c| !inside.contains(c)),
+                    LassoMode::Replace => return cx.notify(),
+                }
+                return self.prune_changed(cx);
+            }
             if !drag.moved && e.button == MouseButton::Left && self.tool == Tool::Select {
                 if let Some(b) = self.bounds {
                     self.selected = self.hit_test(b, e.position);
@@ -508,6 +572,8 @@ struct Overlay {
     image: Option<Arc<RenderImage>>,
     quads: Vec<gpui::PaintQuad>,
     labels: Vec<(Point<Pixels>, gpui::ShapedLine)>,
+    /// The lasso being drawn: its fill and its outline.
+    lasso: Option<(gpui::Path, gpui::Path, bool)>,
 }
 
 impl Element for MapElement {
@@ -606,7 +672,22 @@ impl Element for MapElement {
                 }
             }
         }
-        Overlay { image, quads, labels }
+        // The lasso being drawn, closed back to its start.
+        let lasso = view.drag.as_ref().and_then(|d| d.lasso.as_ref()).filter(|(p, _)| p.len() >= 2).and_then(|(points, mode)| {
+            let screen: Vec<Point<Pixels>> = points.iter().map(|&(x, z)| view.to_screen(bounds, x, z)).collect();
+            let mut fill = gpui::PathBuilder::fill();
+            let mut line = gpui::PathBuilder::stroke(px(1.5));
+            fill.move_to(screen[0]);
+            line.move_to(screen[0]);
+            for &p in &screen[1..] {
+                fill.line_to(p);
+                line.line_to(p);
+            }
+            fill.close();
+            line.close();
+            Some((fill.build().ok()?, line.build().ok()?, *mode == LassoMode::Subtract))
+        });
+        Overlay { image, quads, labels, lasso }
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), o: &mut Overlay, window: &mut Window, cx: &mut App) {
@@ -620,6 +701,30 @@ impl Element for MapElement {
             for (at, line) in &o.labels {
                 let _ = line.paint(*at, px(16.), gpui::TextAlign::Left, None, window, cx);
             }
+            if let Some((fill, line, removing)) = o.lasso.take() {
+                let c = if removing { theme::ERR } else { theme::ACCENT };
+                window.paint_path(fill, theme::alpha(c, 0.14));
+                window.paint_path(line, color(c));
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod lasso_tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_takes_the_chunks_whose_middles_it_holds() {
+        let chunks: Vec<(i32, i32)> = (-2..3).flat_map(|x| (-2..3).map(move |z| (x, z))).collect();
+        // A square from block 0 to 32 holds chunks (0,0), (1,0), (0,1), (1,1).
+        let square = [(0., 0.), (32., 0.), (32., 32.), (0., 32.)];
+        let got = chunks_in_loop(&square, chunks.iter());
+        assert_eq!(got, HashSet::from([(0, 0), (1, 0), (0, 1), (1, 1)]));
+        // A triangle over the top-left half leaves out (1,1).
+        let tri = [(0., 0.), (40., 0.), (0., 40.)];
+        assert_eq!(chunks_in_loop(&tri, chunks.iter()), HashSet::from([(0, 0), (1, 0), (0, 1)]));
+        // Too few points to make a loop.
+        assert!(chunks_in_loop(&[(0., 0.), (32., 32.)], chunks.iter()).is_empty());
     }
 }

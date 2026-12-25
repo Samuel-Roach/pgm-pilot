@@ -8,7 +8,7 @@ use gpui::{Action, App, Menu, MenuItem, OsAction, actions};
 use crate::editor::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use crate::workspace::{CloseWorld, OpenWorld, SaveMap, SaveMapAs, ShowExport};
 
-actions!(help, [OpenWebsite, OpenDocs, ClearRecent]);
+actions!(help, [OpenWebsite, OpenDocs, ClearRecent, ReportProblem, CheckForUpdates, ToggleAutoUpdates, DownloadUpdate]);
 
 /// Opens a world from File › Open Recent.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -46,7 +46,7 @@ pub fn install(cx: &mut App) {
     }
     let recipes: Vec<MenuItem> = pgm_xml::recipes::RECIPES.iter().map(|r| MenuItem::action(r.label, AddRecipe { id: r.id })).collect();
     cx.set_menus(vec![
-        Menu { name: "PGM Pilot".into(), items: vec![MenuItem::action("Quit PGM Pilot", crate::Quit)], disabled: false },
+        Menu { name: "PGM Pilot".into(), items: app_items(cx), disabled: false },
         Menu {
             name: "File".into(),
             items: vec![
@@ -81,6 +81,7 @@ pub fn install(cx: &mut App) {
             items: vec![
                 MenuItem::action("PGM Pilot Website", OpenWebsite),
                 MenuItem::action("Documentation", OpenDocs),
+                MenuItem::action("Report a Problem…", ReportProblem),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu { name: "Add to This Map".into(), items: recipes, disabled: false }),
             ],
@@ -90,8 +91,33 @@ pub fn install(cx: &mut App) {
     crate::hide_help_search();
 }
 
+/// PGM Pilot menu: updates, then Quit.
+fn app_items(cx: &App) -> Vec<MenuItem> {
+    let auto = crate::ui_prefs::load().check_updates;
+    let mut items = Vec::new();
+    if let Some(r) = cx.try_global::<crate::updates::Available>().and_then(|a| a.0.clone()) {
+        items.push(MenuItem::action(format!("Download PGM Pilot {}…", r.version), DownloadUpdate));
+    }
+    items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    items.push(MenuItem::Action { name: "Check for Updates Automatically".into(), action: Box::new(ToggleAutoUpdates), os_action: None, checked: auto, disabled: false });
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action("Quit PGM Pilot", crate::Quit));
+    items
+}
+
 /// The app-wide handlers: links, and clearing the recent list.
 pub fn register(cx: &mut App) {
+    cx.on_action(|_: &ReportProblem, cx| cx.open_url(&crate::crash::problem_url()));
+    cx.on_action(|_: &DownloadUpdate, cx| {
+        let url = cx.try_global::<crate::updates::Available>().and_then(|a| a.0.as_ref().map(|r| r.url.clone())).unwrap_or_else(|| crate::updates::RELEASES.into());
+        cx.open_url(&url);
+    });
+    cx.on_action(|_: &ToggleAutoUpdates, cx| {
+        let mut prefs = crate::ui_prefs::load();
+        prefs.check_updates = !prefs.check_updates;
+        crate::ui_prefs::save(&prefs);
+        install(cx);
+    });
     cx.on_action(|_: &OpenWebsite, cx| cx.open_url(WEBSITE));
     cx.on_action(|_: &OpenDocs, cx| cx.open_url(&format!("{WEBSITE}/docs.html")));
     cx.on_action(|_: &ClearRecent, cx| {

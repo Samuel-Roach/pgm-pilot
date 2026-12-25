@@ -130,6 +130,7 @@ fn thumb(view: View) -> gpui::Div {
         View::Map => (0x2d5f8f, [0x5d8a3c, 0x9c7a4a, 0x5d8a3c, 0x8a4a42, 0x5d8a3c, 0x4a5f8a]),
         View::Height => (0x182c62, [0x248c60, 0xd6c454, 0x248c60, 0xfafafa, 0x248c60, 0xd6c454]),
         View::Schematic => (0x0b0d10, [0x3b424c, 0x2c3139, 0x3b424c, 0xef6f6c, 0x3b424c, 0x5fcf8f]),
+        View::XRay => (0x3f5fbf, [0x3f5fbf, 0xc8c8c8, 0x3f5fbf, 0xd8d8d8, 0x993333, 0x3f5fbf]),
         View::Chunks => (0x0e1012, [0x2a3a31, 0x2a3a31, 0x3a1f22, 0x2a3a31, 0x2a3a31, 0x2a3a31]),
     };
     div().size_full().bg(color(bg)).p(px(6.)).flex().flex_wrap().gap(px(3.)).children(cells.map(|c| div().w(px(16.)).h(px(12.)).rounded(px(2.)).bg(color(c))))
@@ -587,7 +588,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(color(theme::RAISED)))
                     .child(div().pt(px(2.)).child(icon(if p.error { "close" } else { "warning" }, 14.).text_color(color(if p.error { theme::ERR } else { theme::WARN }))))
-                    .child(div().flex_1().child(p.message.clone()))
+                    .child(div().flex_1().child(theme::code_text(&p.message)))
                     .child(mono(line.to_string()).text_size(px(11.)).text_color(color(theme::INK_3)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if this.mode == Mode::Regions {
@@ -796,7 +797,7 @@ impl Workspace {
         // Id, renamed everywhere; then what uses it.
         if let Some(i) = &id {
             let ns = index.definitions.iter().find(|d| d.element == el).map(|d| d.ns).unwrap_or(Namespace::Region);
-            let refs: Vec<_> = index.references_to(ns, i).collect();
+            let refs: Vec<_> = index.uses_of(ns, i);
             let tip = SharedString::from(format!("Enter renames it in all {}", plural(refs.len() + 1, "place", "places")));
             props = props.child(div().id("id-row").child(theme::labelled("Id", theme::PANEL_LABEL_W, div().flex_1().child(self.id_input.clone()))).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()));
             panel = panel.child(std::mem::replace(&mut props, div()));
@@ -958,12 +959,13 @@ impl Workspace {
             let doc = ed.doc();
             let Some(el) = self.resolve_selection(doc) else { return vec![] };
             let kind = doc.name(el).unwrap_or("");
-            let in_regions = doc.ancestors(el).any(|a| doc.name(a) == Some("regions")) || COMPOSITES.contains(&kind);
             let id = doc.attr_value(el, "id").map(|v| v.into_owned());
-            if !in_regions && id.is_none() {
+            let index = FeatureIndex::build(doc);
+            // Members, rules and combining are for regions only: not kits, filters, teams or objectives.
+            let is_region = COMPOSITES.contains(&kind) || index.definitions.iter().any(|d| d.element == el && d.ns == Namespace::Region);
+            if !is_region {
                 return vec![];
             }
-            let index = FeatureIndex::build(doc);
             let def = |rid: &str| index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == rid).map(|d| d.element);
             let members: Vec<Member> = if COMPOSITES.contains(&kind) {
                 doc.child_elements(el)

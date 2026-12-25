@@ -34,6 +34,7 @@ impl Workspace {
             let forget = p.clone();
             let row: SharedString = format!("recent-row-{i}").into();
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let unsaved = crate::recovery::has(&p.join("map.xml"));
             let shown = p.parent().map(|d| d.display().to_string().replacen(&home, "~", 1)).unwrap_or_default();
             motion::stagger(
                 div()
@@ -49,12 +50,13 @@ impl Workspace {
                     .hover(|s| s.bg(color(theme::RAISED)))
                     .active(|s| s.opacity(0.8))
                     .child(icon("folder", 18.).text_color(color(theme::INK_3)))
-                    .child(div().flex_1().flex().flex_col().min_w(px(0.)).child(div().font_weight(FontWeight::MEDIUM).child(name.replace('_', " "))).child(mono(shown).text_size(px(11.)).text_color(color(theme::INK_3)).overflow_hidden().whitespace_nowrap()))
+                    .child(div().flex_1().flex().flex_col().min_w(px(0.)).child(div().flex().items_baseline().gap(px(S2)).child(div().font_weight(FontWeight::MEDIUM).child(name.replace('_', " "))).when(unsaved, |d| d.child(div().text_size(px(11.)).text_color(color(theme::ACCENT)).child("Unsaved changes")))).child(mono(shown).text_size(px(11.)).text_color(color(theme::INK_3)).overflow_hidden().whitespace_nowrap()))
                     .child(div().opacity(0.).group_hover(row, |s| s.opacity(1.)).child(theme::danger_icon_button(("forget-recent", i), "close").tooltip(|_, cx| cx.new(|_| Tooltip("Remove from Recent (the world isn't deleted)".into())).into()).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.forget_recent(&forget, cx);
                     }))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.check(path.clone(), cx))),
+                    // One click shows the world's details; a double click opens it.
+                    .on_click(cx.listener(move |this, e: &gpui::ClickEvent, w, cx| if e.click_count() >= 2 { this.check_and_open(path.clone(), w, cx) } else { this.check(path.clone(), cx) })),
                 SharedString::from(format!("recent-in-{i}")),
                 i,
             )
@@ -121,7 +123,7 @@ impl Workspace {
                     None => rows.push((true, "map.xml", "None yet: pick a gamemode template".into())),
                 }
                 let can_open = check.region_files > 0;
-                let old_proto = check.xml.as_ref().and_then(|(_, p)| p.clone()).filter(|p| p.as_str() < "1.5.0");
+                let old_proto = check.xml.as_ref().and_then(|(_, p)| p.clone()).filter(|p| pgm_xml::protos::parse(p).is_none_or(|v| v < pgm_xml::protos::LATEST));
                 let path = check.path.clone();
                 let path2 = check.path.clone();
                 let has_xml = check.xml.is_some();

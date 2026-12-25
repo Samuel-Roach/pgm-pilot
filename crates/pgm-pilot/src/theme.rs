@@ -291,6 +291,21 @@ pub fn danger_icon_button(id: impl Into<gpui::ElementId>, name: &'static str) ->
     pressable(d, 28.)
 }
 
+/// Text with `code` spans marked by backticks: the backticks are dropped and
+/// the names are drawn in the brightest ink, so ids stand out from the prose.
+pub fn code_text(text: &str) -> gpui::StyledText {
+    let mut plain = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    for (i, part) in text.split('`').enumerate() {
+        let start = plain.len();
+        plain.push_str(part);
+        if i % 2 == 1 && !part.is_empty() {
+            spans.push((start..plain.len(), gpui::HighlightStyle { color: Some(color(INK)), ..Default::default() }));
+        }
+    }
+    gpui::StyledText::new(plain).with_highlights(spans)
+}
+
 /// One option in a segmented control or a toggle chip.
 pub fn chip(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     let d = div().id(id.into()).flex().items_center().px(px(S3)).h(px(26.)).rounded(px(R)).cursor_pointer().child(text.into());

@@ -80,22 +80,24 @@ pub enum View {
     Map,
     Height,
     Schematic,
+    XRay,
     Chunks,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [View::Render, View::Map, View::Height, View::Schematic, View::Chunks];
+    pub const ALL: [View; 6] = [View::Render, View::Map, View::Height, View::Schematic, View::XRay, View::Chunks];
     pub fn label(self) -> &'static str {
         match self {
             View::Render => "Render",
             View::Map => "Map",
             View::Height => "Height",
             View::Schematic => "Schematic",
+            View::XRay => "X-ray",
             View::Chunks => "Chunks",
         }
     }
     pub fn is_3d(self) -> bool {
-        matches!(self, View::Render | View::Schematic)
+        matches!(self, View::Render | View::Schematic | View::XRay)
     }
 }
 
@@ -174,6 +176,10 @@ pub struct Workspace {
     pub export_dest: PathBuf,
     pub rename: Entity<LineInput>,
     pub rename_target: Option<(Namespace, String)>,
+    /// The proto upgrade's plan is shown in the XML view.
+    pub upgrade_open: bool,
+    /// What the last proto upgrade did, shown until dismissed.
+    pub upgrade_report: Option<pgm_xml::protos::Upgrade>,
     pub show_suggestions: bool,
     /// The open section in Metadata & Modules: `info`, `teams` or a module tag.
     pub meta_section: String,
@@ -211,6 +217,8 @@ pub struct Workspace {
     /// Folders, hidden regions and the map centre, kept beside the world.
     /// Export the whole world folder, not just what PGM loads.
     pub export_everything: bool,
+    /// Also pack the export into a .zip beside the folder.
+    pub export_zip: bool,
     /// Which picture becomes map.png.
     pub map_png: crate::panels::export::MapPng,
     /// The rendered map.png, for the kept chunks it was drawn from.
@@ -262,6 +270,10 @@ pub struct Workspace {
     /// sharing this keeps it where it was instead of jumping back to the top.
     pub menu_scroll: gpui::ScrollHandle,
     pub toast_n: usize,
+    /// Bumped on every change; the recovery copy is written once it settles.
+    autosave_n: usize,
+    /// The text last written as the recovery copy, so unchanged text isn't rewritten.
+    recovery_written: Option<u64>,
     /// Whether the map.xml panel is shown beside the module forms.
     pub xml_open: bool,
     /// Bumped on each animated change, to give animations fresh ids.
@@ -378,6 +390,8 @@ impl Workspace {
             export_dest: PathBuf::new(),
             rename,
             rename_target: None,
+            upgrade_open: false,
+            upgrade_report: None,
             show_suggestions: false,
             meta_section: "info".into(),
             module_inputs: HashMap::new(),
@@ -402,6 +416,8 @@ impl Workspace {
             scroll_hold: None,
             menu_scroll: gpui::ScrollHandle::new(),
             toast_n: 0,
+            autosave_n: 0,
+            recovery_written: None,
             xml_w: 480.,
             xml_drag: None,
             xml_anim: 0,
@@ -410,6 +426,7 @@ impl Workspace {
             outline_hidden: Default::default(),
             outline_open: Default::default(),
             export_everything: false,
+            export_zip: false,
             map_png: Default::default(),
             map_render: None,
             prefs: Default::default(),
@@ -490,6 +507,28 @@ impl Workspace {
         .detach();
     }
 
+    /// A double click on a Recent world: open it if it can be opened, else show what's wrong.
+    pub fn check_and_open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+        self.message = None;
+        let task = cx.background_spawn(async move { check_world(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let checked = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !matches!(this.screen, Screen::Welcome(_)) {
+                    return;
+                }
+                if checked.region_files > 0 {
+                    this.open_world(checked.path, false, window, cx);
+                } else {
+                    this.screen = Screen::Welcome(Some(checked));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn open_world(&mut self, path: PathBuf, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         let path = if path.is_file() { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
         if let Some(already_open) = self.already_open.clone() {
@@ -506,7 +545,7 @@ impl Workspace {
             let level = read_level_dat(&world.join("level.dat")).ok();
             let top = render_top_down(&world)?;
             let voxels = load_voxels(&world)?;
-            let atlas = crate::block_textures::load(&voxels.names);
+            let atlas = crate::block_textures::load(&voxels.names).map(Arc::new);
             let mesh = build_terrain(&voxels, atlas);
             let xml = if fresh { None } else { std::fs::read_to_string(world.join("map.xml")).ok() };
             let bytes = dir_size(&world);
@@ -573,6 +612,8 @@ impl Workspace {
         if let Some(text) = xml {
             self.attach_editor(text, false, window, cx);
         }
+        self.recovery_written = None;
+        self.offer_recovery(window, cx);
         // For screenshots and debugging: open straight into a mode and section,
         // e.g. PGM_PILOT_MODE=meta PGM_PILOT_SECTION=kits.
         if let Ok(m) = std::env::var("PGM_PILOT_MODE") {
@@ -665,6 +706,7 @@ impl Workspace {
         let result = editor.update(cx, |e, cx| e.save_to_disk(cx));
         self.message = Some(match result {
             Ok(()) => {
+                self.discard_recovery();
                 self.seq += 1;
                 self.pulse = Some("saved".into());
                 return cx.notify();
@@ -697,6 +739,8 @@ impl Workspace {
             let copied = cx.background_spawn(async move { copy_world(&from, &to, &xml_name, &text) }).await;
             let _ = this.update_in(cx, |this, window, cx| match copied {
                 Ok(()) => {
+                    // The changes now live in the copy; the original keeps its saved text.
+                    this.discard_recovery();
                     this.open_world(dest.clone(), false, window, cx);
                     this.message = Some((format!("Saved a copy as {}. You're editing the copy; the original is unchanged.", dest.display()), false));
                     cx.notify();
@@ -708,6 +752,33 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Upgrades the map to the latest proto in one step (⌘Z undoes it), keeping
+    /// the report of what changed and what to check.
+    pub fn upgrade_proto(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor() else { return };
+        let old = editor.read(cx).text().to_string();
+        let up = pgm_xml::protos::upgrade(&old);
+        if up.text != old {
+            let edit = pgm_xml::recipes::diff_edit(&old, &up.text);
+            self.edit_doc(cx, |_| vec![edit]);
+        }
+        let fixed: usize = up.steps.iter().map(|s| s.fixed.len()).sum();
+        let check: usize = up.steps.iter().map(|s| s.check.len()).sum();
+        self.message = Some((
+            format!(
+                "Upgraded from proto {} to {}: {}, {} to check. ⌘Z undoes it.",
+                pgm_xml::protos::format(up.from),
+                pgm_xml::protos::format(pgm_xml::protos::LATEST),
+                plural(fixed, "fix", "fixes"),
+                plural(check, "thing", "things")
+            ),
+            false,
+        ));
+        self.upgrade_open = false;
+        self.upgrade_report = Some(up);
+        cx.notify();
     }
 
     /// Help › Add to This Map: adds a common setup in one step (⌘Z undoes it all)
@@ -812,8 +883,14 @@ impl Workspace {
         let index = FeatureIndex::build(doc);
         let has_includes = doc.elements().any(|e| doc.name(e) == Some("include"));
         let mut out: Vec<Problem> = doc.diagnostics.iter().map(|d| Problem { offset: d.range.start, message: d.message.clone(), error: d.severity == Severity::Error }).collect();
-        for r in index.unresolved(has_includes) {
+        let proto = pgm_xml::protos::of(doc);
+        // Built-in ids are known in the protos that have them; in older ones they're "too new" below.
+        // Old maps (before 1.4.0) name things with `name` and find teams by display name.
+        for r in index.unresolved(has_includes).into_iter().filter(|r| pgm_xml::protos::built_in_since(r.ns, &r.id).is_none() && !pgm_xml::protos::defined_the_old_way(doc, r.ns, &r.id)) {
             out.push(Problem { offset: r.range.start, message: format!("unknown {} `{}`", r.ns.label(), r.id), error: true });
+        }
+        for t in pgm_xml::protos::too_new(doc, &index) {
+            out.push(Problem { offset: t.range.start, message: format!("{} (this map is proto {})", t.message, pgm_xml::protos::format(proto)), error: true });
         }
         for (_, dup) in index.duplicates() {
             out.push(Problem { offset: dup.range.start, message: format!("{} `{}` is defined twice", dup.ns.label(), dup.id), error: true });
@@ -824,8 +901,98 @@ impl Workspace {
 
     // --- Sync --------------------------------------------------------------
 
+    // --- Crash recovery ----------------------------------------------------
+
+    /// Writes the recovery copy two seconds after the last change, if the map
+    /// has unsaved changes.
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_n += 1;
+        let n = self.autosave_n;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.autosave_n == n {
+                    this.write_recovery(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn write_recovery(&mut self, cx: &mut Context<Self>) {
+        let (Some(p), Some(editor)) = (self.project(), self.editor()) else { return };
+        let path = p.xml_path.clone();
+        let ed = editor.read(cx);
+        if !ed.dirty {
+            return self.discard_recovery();
+        }
+        let text = ed.text();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            h.finish()
+        };
+        if self.recovery_written != Some(hash) {
+            crate::recovery::write(&path, text);
+            self.recovery_written = Some(hash);
+        }
+    }
+
+    /// Forgets this map's recovery copy: after Save, Don't Save, or Save As.
+    pub fn discard_recovery(&mut self) {
+        if let Some(p) = self.project() {
+            crate::recovery::discard(&p.xml_path);
+        }
+        self.recovery_written = None;
+    }
+
+    /// On opening a world: if the app closed before its changes were saved,
+    /// offer them back.
+    fn offer_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.project() else { return };
+        let path = p.xml_path.clone();
+        let Some(rec) = crate::recovery::load(&path) else { return };
+        let on_disk = self.editor().map(|e| e.read(cx).text().to_string());
+        if on_disk.as_deref() == Some(rec.text.as_str()) {
+            return crate::recovery::discard(&path);
+        }
+        let name = self.tab_title(cx);
+        let detail = format!(
+            "PGM Pilot closed before your changes to map.xml were saved. The last copy is from {}.{}",
+            crate::recovery::ago(rec.saved_at),
+            if on_disk.is_none() { " The world has no map.xml on disk." } else { "" }
+        );
+        let answer = window.prompt(gpui::PromptLevel::Warning, &format!("Restore unsaved changes to {name}?"), Some(&detail), &["Restore", "Discard"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let restore = answer.await.map(|a| a == 0).unwrap_or(false);
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The world may have been closed while the prompt was up.
+                if this.project().map(|p| &p.xml_path) != Some(&path) {
+                    return;
+                }
+                if !restore {
+                    crate::recovery::discard(&path);
+                    return;
+                }
+                match this.editor() {
+                    Some(editor) => {
+                        let old = editor.read(cx).text().to_string();
+                        let edit = pgm_xml::recipes::diff_edit(&old, &rec.text);
+                        this.edit_doc(cx, |_| vec![edit]);
+                    }
+                    None => this.attach_editor(rec.text.clone(), true, window, cx),
+                }
+                this.message = Some(("Restored your unsaved changes. Save to keep them; ⌘Z undoes the restore.".into(), false));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Everything that reads the XML refreshes here, after every edit or cursor move.
     pub fn doc_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_autosave(cx);
         let (Some(editor), Some(map), Some(viewport)) = (self.editor(), self.map(), self.viewport()) else { return };
         let ed = editor.read(cx);
         let doc = ed.doc();
@@ -1293,7 +1460,7 @@ impl Workspace {
         let (id, uses) = {
             let doc = editor.read(cx).doc();
             let id = doc.attr_value(el, "id").map(|v| v.into_owned());
-            let uses = id.as_ref().map_or(0, |id| FeatureIndex::build(doc).references_to(Namespace::Region, id).count());
+            let uses = id.as_ref().map_or(0, |id| FeatureIndex::build(doc).uses_of(Namespace::Region, id).len());
             (id, uses)
         };
         self.edit_doc(cx, |doc| vec![regions::remove_element(doc, el)]);
@@ -1589,7 +1756,12 @@ impl Workspace {
     pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
         if let Some(v) = self.viewport() {
-            v.update(cx, |v, cx| v.set_look(if view == View::Schematic { Look::Schematic } else { Look::Render }, cx));
+            let look = match view {
+                View::Schematic => Look::Schematic,
+                View::XRay => Look::XRay,
+                _ => Look::Render,
+            };
+            v.update(cx, |v, cx| v.set_look(look, cx));
         }
         if let Some(m) = self.map() {
             m.update(cx, |m, cx| m.set_mode(view_mode(view), cx));

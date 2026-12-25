@@ -37,6 +37,7 @@ impl Workspace {
         let top = project.top.clone();
         let world_bytes = project.world_bytes;
         let keep = map.read(cx).keep.clone();
+        let lasso = map.read(cx).lasso;
         let total = top.chunks.len();
         let kept = keep.len();
         let empty = top.chunks.values().filter(|c| c.non_air == 0).count();
@@ -100,6 +101,7 @@ impl Workspace {
                     .flex_col()
                     .gap(px(2.))
                     .child(h2("Select").px(px(S2)).pb(px(S1)))
+                    .child(self.prune_tool_choice(&map, cx))
                     .child(map_action("near", "frame", "Keep near regions".into(), "Keep every chunk within 2 of a bounded region").on_click(cx.listener(|this, _, _, cx| {
                         if let Some(m) = this.map() {
                             if !m.update(cx, |m, cx| m.keep_near_regions(2, cx)) {
@@ -163,7 +165,14 @@ impl Workspace {
                     .text_size(px(12.))
                     .child(legend(color(theme::INK_3), "Keep"))
                     .child(legend(theme::alpha(theme::ERR, 0.7), "Delete"))
-                    .child(div().id("prune-help").child(icon("info", 14.).text_color(color(theme::INK_3))).tooltip(|_, cx| cx.new(|_| Tooltip("Click or drag to flip chunks. Right-drag or scroll to pan.".into())).into())),
+                    .child(div().id("prune-help").child(icon("info", 14.).text_color(color(theme::INK_3))).tooltip(move |_, cx| {
+                        let tip = if lasso {
+                            "Draw a loop to keep only the chunks inside it. Hold ⇧ to keep more, ⌥ to delete the chunks inside. Right-drag or scroll to pan."
+                        } else {
+                            "Click or drag to flip chunks. Right-drag or scroll to pan."
+                        };
+                        cx.new(|_| Tooltip(tip.into())).into()
+                    })),
             );
 
         let right = div()
@@ -194,6 +203,27 @@ impl Workspace {
             );
 
         div().size_full().flex().child(left).child(center).child(right).into_any_element()
+    }
+
+    /// Brush (click or drag to flip chunks) or Lasso (draw a loop).
+    fn prune_tool_choice(&self, map: &gpui::Entity<crate::map_view::MapView>, cx: &mut Context<Self>) -> gpui::Div {
+        let lasso = map.read(cx).lasso;
+        let pick = |id: &'static str, text: &'static str, on: bool, value: bool, map: gpui::Entity<crate::map_view::MapView>| {
+            theme::chip(id, text, on).on_click(move |_, _, cx| {
+                map.update(cx, |m, cx| {
+                    m.lasso = value;
+                    cx.notify();
+                })
+            })
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(S1))
+            .px(px(S1))
+            .pb(px(S2))
+            .child(pick("prune-brush", "Brush", !lasso, false, map.clone()))
+            .child(pick("prune-lasso", "Lasso", lasso, true, map.clone()))
     }
 
     pub fn export_pruned(&mut self, window: &mut Window, cx: &mut Context<Self>) {

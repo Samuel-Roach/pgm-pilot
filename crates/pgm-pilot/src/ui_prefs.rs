@@ -5,11 +5,26 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     /// The Regions view's panel (map.xml, problems) is folded away.
     pub dock_collapsed: bool,
+    /// Look for a new release once a day (PGM Pilot › Check for Updates Automatically).
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// When that last happened, in seconds since 1970.
+    pub last_update_check: u64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        UiPrefs { dock_collapsed: false, check_updates: true, last_update_check: 0 }
+    }
 }
 
 fn file() -> Option<PathBuf> {
@@ -36,7 +51,7 @@ mod tests {
 
     #[test]
     fn prefs_read_back_and_tolerate_old_files() {
-        let p = UiPrefs { dock_collapsed: true };
+        let p = UiPrefs { dock_collapsed: true, ..UiPrefs::default() };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<UiPrefs>(&s).unwrap(), p);
         // A file from a later version with other keys, or an empty one, still loads.

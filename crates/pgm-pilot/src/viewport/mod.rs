@@ -124,6 +124,8 @@ impl DrawTool {
 pub enum Look {
     Render,
     Schematic,
+    /// Textured, with the natural stone and earth taken away.
+    XRay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,6 +283,11 @@ pub struct Viewport {
     voxels: Arc<Voxels>,
     gpu: Option<Result<Gpu, String>>,
     mesh: Option<TerrainMesh>,
+    /// The block textures, kept to rebuild the terrain (for X-ray and back).
+    atlas: Option<Arc<crate::block_textures::BlockTextures>>,
+    atlas_on_gpu: bool,
+    /// Bumped per terrain rebuild, so only the newest one is shown.
+    rebuild_n: usize,
     pub camera: Camera,
     /// Where to put the camera instead of framing the world (the map's last view).
     pub restore_camera: Option<[f32; 6]>,
@@ -340,6 +347,9 @@ impl Viewport {
             voxels,
             gpu: None,
             mesh_faces: (mesh.indices.len() + mesh.translucent.len()) / 6,
+            atlas: mesh.atlas.clone(),
+            atlas_on_gpu: false,
+            rebuild_n: 0,
             mesh: Some(mesh),
             camera: Camera::new(),
             preset: Preset::Free,
@@ -404,8 +414,37 @@ impl Viewport {
     }
 
     pub fn set_look(&mut self, look: Look, cx: &mut Context<Self>) {
+        let rebuild = (self.look == Look::XRay) != (look == Look::XRay);
         self.look = look;
+        if rebuild {
+            self.rebuild_terrain(cx);
+        }
         self.changed(cx);
+    }
+
+    /// Builds the terrain again in the background, with or without X-ray; the
+    /// old terrain stays on screen until the new one is ready.
+    fn rebuild_terrain(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_n += 1;
+        let n = self.rebuild_n;
+        let voxels = self.voxels.clone();
+        let atlas = self.atlas.clone();
+        let xray = self.look == Look::XRay;
+        let task = cx.background_spawn(async move {
+            let hidden: Option<Vec<bool>> = xray.then(|| voxels.names.iter().map(|n| mesh::xray_hides(n)).collect());
+            mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let mesh = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.rebuild_n == n {
+                    this.mesh_faces = (mesh.indices.len() + mesh.translucent.len()) / 6;
+                    this.mesh = Some(mesh);
+                    this.changed(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 0: every label, 1: only the selected region's, 2: none.
@@ -1085,8 +1124,10 @@ impl Viewport {
         let Some(Ok(gpu)) = &mut self.gpu else { return None };
         if let Some(mesh) = self.mesh.take() {
             gpu.upload_terrain(&mesh.vertices, &mesh.indices, &mesh.translucent);
-            if let Some(atlas) = &mesh.atlas {
+            // A rebuilt mesh shares the textures already on the GPU.
+            if let Some(atlas) = mesh.atlas.as_ref().filter(|_| !self.atlas_on_gpu) {
                 gpu.set_atlas(atlas);
+                self.atlas_on_gpu = true;
             }
         }
         let vp = cam.view_proj(aspect);
@@ -1131,8 +1172,10 @@ impl Viewport {
         let Some(Ok(gpu)) = &mut self.gpu else { return None };
         if let Some(mesh) = self.mesh.take() {
             gpu.upload_terrain(&mesh.vertices, &mesh.indices, &mesh.translucent);
-            if let Some(atlas) = &mesh.atlas {
+            // A rebuilt mesh shares the textures already on the GPU.
+            if let Some(atlas) = mesh.atlas.as_ref().filter(|_| !self.atlas_on_gpu) {
                 gpu.set_atlas(atlas);
+                self.atlas_on_gpu = true;
             }
         }
         let cam = self.camera;

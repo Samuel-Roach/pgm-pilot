@@ -38,12 +38,12 @@ impl Namespace {
     }
 }
 
-const REGION_ELEMENTS: &[&str] = &[
+pub(crate) const REGION_ELEMENTS: &[&str] = &[
     "cuboid", "cylinder", "sphere", "rectangle", "circle", "block", "point", "half", "above", "below", "union",
     "intersect", "negative", "complement", "translate", "mirror", "everywhere", "nowhere", "region",
 ];
 
-const FILTER_ELEMENTS: &[&str] = &[
+pub(crate) const FILTER_ELEMENTS: &[&str] = &[
     "all", "any", "not", "one", "allow", "deny", "material", "carrying", "holding", "wearing", "objective",
     "kill-streak", "random", "time", "cause", "class", "void", "flying", "crouching", "sprinting", "walking",
     "can-fly", "effect", "filter", "same-team", "attacker", "victim", "spawn", "structural-load", "variable",
@@ -162,7 +162,11 @@ impl FeatureIndex {
                 let attr_name = doc.slice(a.name.clone());
                 let Some(value) = a.value.clone() else { continue };
                 // `<team>` inside `<teams>` uses `id`, and its `team` attribute does not occur; elsewhere `team=` is a reference.
-                let Some((ns, list)) = attr_namespace(attr_name) else { continue };
+                let Some((mut ns, list)) = attr_namespace(attr_name) else { continue };
+                // An old map's `<filter parents="…">` lists filters, not kits.
+                if attr_name == "parents" && name == "filter" {
+                    ns = Namespace::Filter;
+                }
                 // `region=` on an element inside <regions> defining a region is still a reference, which is what we want.
                 let raw = doc.slice(value.clone());
                 if list {
@@ -176,6 +180,10 @@ impl FeatureIndex {
                             index.references.push(Reference { ns, id: trimmed.to_string(), element: el, range: start..start + trimmed.len() });
                         }
                         offset += part.len() + 1;
+                    }
+                } else if ns == Namespace::Filter {
+                    for (id, range) in filter_names(raw, value.start) {
+                        index.references.push(Reference { ns, id, element: el, range });
                     }
                 } else if !raw.trim().is_empty() && !raw.contains(['{', '$']) {
                     index.references.push(Reference { ns, id: raw.to_string(), element: el, range: value });
@@ -212,21 +220,38 @@ impl FeatureIndex {
         self.references.iter().filter(move |r| r.ns == ns && r.id == id)
     }
 
-    /// References whose id has no definition. With includes, kits and filters
-    /// may be defined in an included file, so only regions and teams are checked.
+    /// References whose id has no definition. With includes, regions, kits and
+    /// filters may be defined in an included file, so only teams are checked.
     /// Objective ids are not checked yet: PGM gives some objectives default ids.
     pub fn unresolved(&self, has_includes: bool) -> Vec<&Reference> {
         self.references
             .iter()
             .filter(|r| match r.ns {
-                Namespace::Region => !BUILT_IN_REGIONS.contains(&r.id.as_str()),
+                Namespace::Region => !has_includes && !BUILT_IN_REGIONS.contains(&r.id.as_str()),
                 Namespace::Team => true,
                 Namespace::Filter => !has_includes && !BUILT_IN_FILTERS.contains(&r.id.as_str()),
                 Namespace::Kit => !has_includes,
                 _ => false,
             })
-            .filter(|r| self.definition(r.ns, &r.id).is_none())
+            .filter(|r| self.resolve(r.ns, &r.id).is_none())
             .collect()
+    }
+
+    /// What a reference points at. From proto 1.4.0 ids share one space and
+    /// regions and teams are filters too, so `filter="red-team"` and
+    /// `deny(spawn)` name a team and a region.
+    pub fn resolve(&self, ns: Namespace, id: &str) -> Option<&Definition> {
+        self.definition(ns, id).or_else(|| match ns {
+            Namespace::Filter => self.definition(Namespace::Region, id).or_else(|| self.definition(Namespace::Team, id)),
+            _ => None,
+        })
+    }
+
+    /// Every reference that resolves to the definition `ns`/`id`, including
+    /// filter references that reach a region or team.
+    pub fn uses_of(&self, ns: Namespace, id: &str) -> Vec<&Reference> {
+        let as_filter = matches!(ns, Namespace::Region | Namespace::Team) && self.definition(Namespace::Filter, id).is_none();
+        self.references.iter().filter(|r| r.id == id && (r.ns == ns || (as_filter && r.ns == Namespace::Filter))).collect()
     }
 
     /// Ids defined more than once in the same namespace.
@@ -267,7 +292,7 @@ pub fn rename(doc: &Document, ns: Namespace, old: &str, new: &str) -> Result<Vec
         return Err(RenameError::AlreadyExists);
     }
     let mut edits = vec![TextEdit::replace(def.range.clone(), new)];
-    edits.extend(index.references_to(ns, old).map(|r| TextEdit::replace(r.range.clone(), new)));
+    edits.extend(index.uses_of(ns, old).into_iter().map(|r| TextEdit::replace(r.range.clone(), new)));
     Ok(edits)
 }
 
@@ -362,6 +387,64 @@ pub fn outline(doc: &Document) -> Vec<OutlineItem> {
         }
     }
     items
+}
+
+/// The filter ids a filter attribute names, with their ranges, given the
+/// value and where it starts. PGM reads a plain id, a formula such as
+/// `all(a, not(b))` (functions all, any, one, not, allow, deny; names may be
+/// quoted), or a variable test such as `score=5..`, which names no filter.
+pub fn filter_names(raw: &str, start: usize) -> Vec<(String, Range<usize>)> {
+    if raw.trim().is_empty() || raw.contains(['{', '$']) {
+        return Vec::new();
+    }
+    if !raw.contains('(') {
+        return if raw.contains('=') { Vec::new() } else { vec![(raw.to_string(), start..start + raw.len())] };
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b')' | b',' => i += 1,
+            c if c.is_ascii_whitespace() => i += 1,
+            q @ (b'"' | b'\'') => {
+                // A quoted name runs to the matching quote; a backslash escapes the next character.
+                let open = i + 1;
+                let mut j = open;
+                while j < bytes.len() && bytes[j] != q {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                let end = j.min(bytes.len());
+                let after = (end + 1).min(bytes.len());
+                if !followed_by_paren(bytes, after) {
+                    let name = raw[open..end].replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\");
+                    if !name.is_empty() && !name.contains('=') {
+                        out.push((name, start + open..start + end));
+                    }
+                }
+                i = after;
+            }
+            _ => {
+                let begin = i;
+                while i < bytes.len() && !matches!(bytes[i], b'(' | b')' | b',') && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let word = &raw[begin..i];
+                // A word before `(` is a function name; a word with `=` tests a variable.
+                if !followed_by_paren(bytes, i) && !word.contains('=') {
+                    out.push((word.to_string(), start + begin..start + i));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn followed_by_paren(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'(')
 }
 
 /// Regions every map has without defining them.

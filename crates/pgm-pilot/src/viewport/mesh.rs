@@ -1,6 +1,7 @@
 //! Meshes for the 3D view: the world's visible block faces, with simple
 //! ambient occlusion, and the translucent shapes of regions.
 
+use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use pgm_world::voxels::{RenderKind, Voxels};
@@ -36,7 +37,18 @@ pub struct TerrainMesh {
     /// Blended faces (stained glass, ice, water), drawn after the rest.
     pub translucent: Vec<u32>,
     /// Block models and textures from the Minecraft jar, when one was found.
-    pub atlas: Option<BlockTextures>,
+    pub atlas: Option<Arc<BlockTextures>>,
+}
+
+/// Blocks the X-ray view hides: the natural stone and earth that fill a map,
+/// so builds, tunnels and wool rooms inside it show. Builders' blocks stay.
+pub fn xray_hides(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    let n = n.split('[').next().unwrap_or(n);
+    matches!(
+        n,
+        "stone" | "granite" | "diorite" | "andesite" | "deepslate" | "tuff" | "calcite" | "dirt" | "coarse_dirt" | "rooted_dirt" | "grass_block" | "podzol" | "mycelium" | "sand" | "red_sand" | "gravel" | "netherrack" | "bedrock"
+    )
 }
 
 /// The six face directions: normal, and the two in-plane axes (u, v) whose
@@ -116,19 +128,25 @@ fn corner_ao(v: &Voxels, solid: &dyn Fn(u16) -> bool, x: i32, y: i32, z: i32, fa
 
 /// Builds the mesh of every visible face: block models and textures when
 /// `atlas` is given, else flat-coloured cubes.
-pub fn build_terrain(v: &Voxels, atlas: Option<BlockTextures>) -> TerrainMesh {
+pub fn build_terrain(v: &Voxels, atlas: Option<Arc<BlockTextures>>) -> TerrainMesh {
+    build_terrain_hiding(v, atlas, None)
+}
+
+/// As `build_terrain`, treating the palette entries marked in `hidden` as air.
+pub fn build_terrain_hiding(v: &Voxels, atlas: Option<Arc<BlockTextures>>, hidden: Option<&[bool]>) -> TerrainMesh {
+    let hides = |b: usize| hidden.is_some_and(|h| h.get(b).copied().unwrap_or(false));
     let mut out = Out { vertices: Vec::new(), opaque: Vec::new(), translucent: Vec::new() };
     let kinds = &v.kinds;
     let extents: Vec<(f32, f32)> = v.names.iter().map(|n| extent(n)).collect();
     // A full cube of opaque pixels hides the faces of its neighbours.
     let occludes: Vec<bool> = (0..v.names.len())
-        .map(|b| match atlas.as_ref().and_then(|a| a.looks.get(b).cloned().flatten()) {
+        .map(|b| if hides(b) { false } else { match atlas.as_ref().and_then(|a| a.looks.get(b).cloned().flatten()) {
             Some(look) => match &*look {
                 Look::Cube(f) => kinds[b] != RenderKind::Liquid && f.iter().all(|f| atlas.as_ref().is_some_and(|a| a.alpha_of(f.layer) == Alpha::Opaque)),
                 _ => false,
             },
             None => kinds[b] == RenderKind::Opaque,
-        })
+        } })
         .collect();
     let solid = |b: u16| occludes[b as usize];
     // Block states as stored by modern worlds, per palette entry.
@@ -150,7 +168,7 @@ pub fn build_terrain(v: &Voxels, atlas: Option<BlockTextures>) -> TerrainMesh {
                     continue;
                 }
                 let kind = kinds[b as usize];
-                if kind == RenderKind::Invisible {
+                if kind == RenderKind::Invisible || hides(b as usize) {
                     continue;
                 }
                 let (lx, lz, ly) = ((i & 15) as i32, ((i >> 4) & 15) as i32, (i >> 8) as i32);
@@ -511,5 +529,27 @@ mod tests {
             let cross = [du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]];
             assert_eq!(cross, n, "u × v must equal the normal for counter-clockwise winding");
         }
+    }
+
+    /// A 16×16×16 cube of stone with one block of wool buried in the middle.
+    fn buried_wool() -> Voxels {
+        use pgm_world::voxels::{RenderKind, VoxelChunk};
+        let mut section = Box::new([1u16; 4096]);
+        section[8 << 8 | 8 << 4 | 8] = 2;
+        let mut v = Voxels { min_y: 0, section_count: 1, names: vec!["air".into(), "minecraft:stone".into(), "minecraft:red_wool".into()], props: vec![String::new(); 3], colors: vec![[0; 3], [128; 3], [200, 0, 0]], kinds: vec![RenderKind::Invisible, RenderKind::Opaque, RenderKind::Opaque], ..Default::default() };
+        v.chunks.insert((0, 0), VoxelChunk { sections: vec![Some(section)] });
+        v
+    }
+
+    #[test]
+    fn xray_shows_what_stone_hides() {
+        let v = buried_wool();
+        let faces = |m: &TerrainMesh| m.indices.len() / 6;
+        // Normally only the cube's outside shows: 6 sides of 16×16.
+        assert_eq!(faces(&build_terrain(&v, None)), 6 * 256);
+        // X-ray takes the stone away: just the wool's six faces.
+        let hidden: Vec<bool> = v.names.iter().map(|n| xray_hides(n)).collect();
+        assert_eq!(faces(&build_terrain_hiding(&v, None, Some(&hidden))), 6);
+        assert!(xray_hides("minecraft:grass_block") && !xray_hides("minecraft:end_stone") && !xray_hides("minecraft:stone_bricks"));
     }
 }

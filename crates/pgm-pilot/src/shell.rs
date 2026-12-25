@@ -47,7 +47,75 @@ impl Shell {
         for world in worlds {
             this.push(Some(world), window, cx);
         }
+        // After the window is up: last time's crash, then the daily update check.
+        let shell = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.offer_crash_report(window, cx);
+                if crate::updates::due() {
+                    shell.check_for_updates(false, window, cx);
+                }
+            });
+        });
         this
+    }
+
+    /// Shows a message in the active tab.
+    fn tell(&self, text: String, error: bool, cx: &mut Context<Self>) {
+        self.tabs[self.active].ws.update(cx, |w, cx| {
+            w.message = Some((text, error));
+            cx.notify();
+        });
+    }
+
+    /// Asks GitHub for a newer release. `asked`: from the menu, so "up to date"
+    /// and failures are reported too; the daily check only speaks up for news.
+    fn check_for_updates(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { crate::updates::check() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok() {
+                    crate::updates::mark_checked();
+                }
+                match result {
+                    Ok(Some(r)) => {
+                        this.tell(format!("PGM Pilot {} is available. Get it from PGM Pilot › Download PGM Pilot {}.", r.version, r.version), false, cx);
+                        cx.set_global(crate::updates::Available(Some(r)));
+                        crate::menus::install(cx);
+                    }
+                    Ok(None) if asked => this.tell(format!("PGM Pilot {} is the newest version.", crate::updates::current()), false, cx),
+                    Err(e) if asked => this.tell(format!("Couldn't check for updates: {e}"), true, cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// If the app crashed last time, offers to report it.
+    fn offer_crash_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = crate::crash::pending() else { return };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "PGM Pilot ran into a problem last time",
+            Some("A crash report was saved. Reporting it opens a GitHub issue you can read before sending; it holds the error and the app version, not your maps. Unsaved changes are offered back when you open the world."),
+            &["Report on GitHub…", "Show Report", "Not Now"],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            let answer = answer.await.unwrap_or(2);
+            let _ = cx.update(|_, cx| {
+                if answer == 0 {
+                    cx.open_url(&crate::crash::crash_issue_url(&report));
+                }
+                let seen = crate::crash::mark_seen(&report);
+                if answer == 1 {
+                    cx.reveal_path(&seen);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Where keys go: the active map.
@@ -173,6 +241,8 @@ impl Shell {
                     if ws.read(cx).is_dirty(cx) {
                         return;
                     }
+                } else {
+                    ws.update(cx, |w, _| w.discard_recovery());
                 }
                 if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                     this.remove_tab(i, window, cx);
@@ -214,7 +284,10 @@ impl Shell {
                             ws.read(cx).is_dirty(cx)
                         })
                         .unwrap_or(true),
-                    1 => false,
+                    1 => {
+                        let _ = this.update(cx, |_, cx| ws.update(cx, |w, _| w.discard_recovery()));
+                        false
+                    }
                     _ => true,
                 };
                 if keep_open {
@@ -348,6 +421,7 @@ impl Render for Shell {
             .font_family(theme::SANS)
             .key_context("Shell")
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(|this, _: &crate::menus::CheckForUpdates, w, cx| this.check_for_updates(true, w, cx)))
             .on_action(cx.listener(|this, a: &crate::menus::OpenRecent, w, cx| this.open_recent(a.path.clone(), w, cx)))
             .on_action(cx.listener(|this, _: &CloseWorld, w, cx| this.close_tab(this.tabs[this.active].id, w, cx)))
             .on_action(cx.listener(|this, _: &NewTab, w, cx| this.new_tab(w, cx)))

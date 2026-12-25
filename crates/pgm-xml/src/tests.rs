@@ -472,3 +472,37 @@ fn modes_are_picked_by_id_with_spaces() {
         assert_eq!(index.references_to(crate::pgm::Namespace::Mode, id).count(), 1, "{id} used");
     }
 }
+
+#[test]
+fn filter_formulas_name_only_their_leaves() {
+    use crate::pgm::filter_names;
+    let ids = |s: &str| filter_names(s, 0).into_iter().map(|(id, r)| { assert_eq!(&s[r.clone()], id); id }).collect::<Vec<_>>();
+    assert_eq!(ids("only-red"), ["only-red"]);
+    assert_eq!(ids("deny(void)"), ["void"]);
+    assert_eq!(ids("all(a, not(b), any(c,d))"), ["a", "b", "c", "d"]);
+    assert_eq!(ids("not ( alive )"), ["alive"]);
+    assert_eq!(ids("all(\"red spawn\", score=5..)"), ["red spawn"]);
+    assert!(ids("score=5..").is_empty());
+    assert!(ids("one()").is_empty());
+
+    let xml = "<map proto=\"1.5.0\">\n<teams><team id=\"red\">Red</team></teams>\n<filters><team id=\"only-red\">red</team></filters>\n<regions><apply enter=\"deny(void)\" leave=\"all(only-red, not(gone))\"/></regions>\n</map>";
+    let doc = Document::parse(xml);
+    let index = FeatureIndex::build(&doc);
+    let unknown: Vec<_> = index.unresolved(false).iter().map(|r| r.id.clone()).collect();
+    assert_eq!(unknown, ["void", "gone"]);
+    // A rename reaches the name inside a formula.
+    let edits = rename(&doc, Namespace::Filter, "only-red", "red-only").unwrap();
+    assert!(apply_edits(xml, &edits).contains("leave=\"all(red-only, not(gone))\""));
+}
+
+#[test]
+fn regions_and_teams_are_filters_too() {
+    let xml = "<map proto=\"1.5.0\">\n<teams><team id=\"red-team\">Red</team></teams>\n<regions><cuboid id=\"spawn\" min=\"0,0,0\" max=\"1,1,1\"/>\n<apply enter=\"deny(red-team)\" use=\"not(spawn)\" block=\"blue-team\" region=\"spawn\"/></regions>\n</map>";
+    let doc = Document::parse(xml);
+    let index = FeatureIndex::build(&doc);
+    let unknown: Vec<_> = index.unresolved(false).iter().map(|r| r.id.clone()).collect();
+    assert_eq!(unknown, ["blue-team"]);
+    assert_eq!(index.uses_of(Namespace::Region, "spawn").len(), 2);
+    let out = apply_edits(xml, &rename(&doc, Namespace::Team, "red-team", "reds").unwrap());
+    assert!(out.contains("enter=\"deny(reds)\""), "{out}");
+}

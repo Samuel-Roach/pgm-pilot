@@ -315,7 +315,10 @@ impl Workspace {
                         MapPng::World => "none",
                         MapPng::File(_) => "your image",
                     }))
-                    .when(self.export_everything, |d| d.child(file("…".into(), "the rest of the world"))),
+                    .when(self.export_everything, |d| d.child(file("…".into(), "the rest of the world")))
+                    .when(self.export_zip, |d| {
+                        d.child(div().flex().items_center().gap(px(S2)).h(px(26.)).mt(px(S1)).child(icon("file", 14.).text_color(color(theme::INK_2))).child(mono(format!("{dest_name}.zip")).flex_1().text_size(px(12.))).child(div().text_size(px(12.)).text_color(color(theme::INK_3)).child("the folder, zipped")))
+                    }),
             )
             .child(
                 div()
@@ -330,6 +333,22 @@ impl Workspace {
                     }))
                     .child(div().flex_1())
                     .child(self.export_everything_switch(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(S2))
+                    .min_h(px(theme::CONTROL_H + 4.))
+                    .child(div().text_color(color(theme::INK_2)).child("Also make a .zip"))
+                    .child(div().id("zip-help").child(icon("info", 14.).text_color(color(theme::INK_3))).tooltip(|_, cx| {
+                        cx.new(|_| Tooltip("Packs the exported folder into a .zip next to it, ready to upload or send.".into())).into()
+                    }))
+                    .child(div().flex_1())
+                    .child(crate::panels::kit::switch("export-zip", self.export_zip, None).on_click(cx.listener(|this, _, _, cx| {
+                        this.export_zip = !this.export_zip;
+                        cx.notify();
+                    }))),
             )
             .child(div().mt_auto().flex().flex_col().when(ready, |d| {
                 d.child(
@@ -357,6 +376,7 @@ impl Workspace {
         let text = editor.read(cx).text().to_string();
         let dest = self.export_dest.clone();
         let everything = self.export_everything;
+        let make_zip = self.export_zip;
         // The picture to write as map.png (the world's own is copied with the rest).
         let png: Option<Result<Vec<u8>, String>> = match &self.map_png {
             MapPng::World => None,
@@ -384,19 +404,87 @@ impl Workspace {
             if let Some(png) = png {
                 std::fs::write(dest.join("map.png"), png.map_err(anyhow::Error::msg)?)?;
             }
-            anyhow::Ok((report, dest))
+            let zip = if make_zip { Some(zip_folder(&dest)?) } else { None };
+            anyhow::Ok((report, dest, zip))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.message = Some(match result {
-                    Ok((r, dest)) => (format!("Exported to {} with {} and the current map.xml.", dest.display(), plural(r.kept, "chunk", "chunks")), false),
+                    Ok((r, dest, None)) => (format!("Exported to {} with {} and the current map.xml.", dest.display(), plural(r.kept, "chunk", "chunks")), false),
+                    Ok((r, dest, Some(zip))) => (format!("Exported to {} with {}, and zipped it as {}.", dest.display(), plural(r.kept, "chunk", "chunks"), zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), false),
                     Err(e) => (format!("Export failed: {e:#}"), true),
                 });
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+/// Packs an exported folder into `<folder>.zip` beside it, with the folder as the
+/// one top-level entry. Region files and pictures are already compressed, so
+/// they're stored as they are; the rest is deflated.
+pub fn zip_folder(dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow::anyhow!("the export folder has no name"))?;
+    let out = dir.with_file_name(format!("{name}.zip"));
+    let tmp = dir.with_file_name(format!(".{name}.zip.part"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
+    let deflate = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let store = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            out.push(p.clone());
+            if e.file_type()?.is_dir() {
+                walk(&p, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut paths = Vec::new();
+    walk(dir, &mut paths)?;
+    zip.add_directory(format!("{name}/"), deflate)?;
+    for p in paths {
+        let rel = p.strip_prefix(dir)?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+        let entry = format!("{name}/{rel}");
+        if p.is_dir() {
+            zip.add_directory(format!("{entry}/"), deflate)?;
+        } else {
+            let packed = matches!(p.extension().and_then(|e| e.to_str()), Some("mca" | "mcr" | "png" | "zip" | "gz" | "dat"));
+            zip.start_file(entry, if packed { store } else { deflate })?;
+            zip.write_all(&std::fs::read(&p)?)?;
+        }
+    }
+    zip.finish()?;
+    std::fs::rename(&tmp, &out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod zip_tests {
+    #[test]
+    fn the_zip_holds_the_folder() {
+        let base = std::env::temp_dir().join(format!("pgm-pilot-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("Grande-export");
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        std::fs::write(dir.join("map.xml"), "<map/>").unwrap();
+        std::fs::write(dir.join("region/r.0.0.mca"), [7u8; 100]).unwrap();
+        let out = super::zip_folder(&dir).unwrap();
+        assert_eq!(out, base.join("Grande-export.zip"));
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut names: Vec<String> = z.file_names().map(String::from).collect();
+        names.sort();
+        assert_eq!(names, ["Grande-export/", "Grande-export/map.xml", "Grande-export/region/", "Grande-export/region/r.0.0.mca"]);
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("Grande-export/map.xml").unwrap(), &mut xml).unwrap();
+        assert_eq!(xml, "<map/>");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -7,11 +7,14 @@ use pgm_xml::pgm::{self, FeatureIndex};
 use crate::icons::icon;
 use crate::templates::{POPULAR, TEMPLATES};
 use crate::motion;
-use crate::theme::{self, S2, S3, S4, S5, color, h1, h2, label, mono, plural};
+use crate::theme::{self, S1, S2, S3, S4, S5, color, h1, h2, label, mono, plural, primary_button};
 use crate::viewport::Tooltip;
 use crate::workspace::{Mode, Workspace};
 
-pub const LATEST_PROTO: &str = "1.5.1";
+/// The newest proto, as text.
+pub fn latest_proto() -> String {
+    pgm_xml::protos::format(pgm_xml::protos::LATEST)
+}
 
 impl Workspace {
     fn render_template_picker(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -137,8 +140,9 @@ impl Workspace {
             .child(div().flex_1().min_h(px(0.)).child(editor.clone()));
 
         // Proto, rename (when the cursor is on an id), problems.
-        let proto = meta.proto.clone().unwrap_or_else(|| "?".into());
-        let latest = proto == LATEST_PROTO;
+        let proto = meta.proto.clone().unwrap_or_else(|| "none (1.0.0)".into());
+        let latest = pgm_xml::protos::of(ed.doc()) >= pgm_xml::protos::LATEST;
+        let open = self.upgrade_open;
         let proto_row = div()
             .flex()
             .items_center()
@@ -146,10 +150,32 @@ impl Workspace {
             .child(div().flex_1().text_color(color(theme::INK_2)).child("Proto"))
             .child(mono(proto.clone()))
             .when(!latest, |d| {
-                d.child(div().id("proto-old").child(icon("info", 14.).text_color(color(theme::INK_3))).tooltip(|_, cx| cx.new(|_| Tooltip(format!("The latest is {LATEST_PROTO}. An upgrade assistant is still TODO.").into())).into()))
+                d.child(
+                    div()
+                        .id("proto-upgrade")
+                        .flex()
+                        .items_center()
+                        .gap(px(S1))
+                        .px(px(S2))
+                        .h(px(26.))
+                        .rounded(px(theme::R))
+                        .border_1()
+                        .border_color(color(theme::HAIRLINE_STRONG))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(theme::RAISED)))
+                        .child(if open { "Hide" } else { "Upgrade…" })
+                        .tooltip(|_, cx| cx.new(|_| Tooltip(format!("See what changes between this proto and {}, then upgrade in one step.", latest_proto()).into())).into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.upgrade_open = !this.upgrade_open;
+                            cx.notify();
+                        })),
+                )
             });
+        let upgrade_panel = (!latest && open).then(|| self.upgrade_plan(ed.text(), cx));
+        let upgrade_report = self.upgrade_report.as_ref().filter(|_| latest).map(|up| Self::upgrade_report_view(up, cx));
         let rename = self.rename_target.as_ref().map(|(ns, id)| {
-            let refs = index.references_to(*ns, id).count();
+            let refs = index.uses_of(*ns, id).len();
             motion::enter(
                 div()
                     .flex()
@@ -175,6 +201,8 @@ impl Workspace {
             .flex_col()
             .gap(px(S5))
             .child(proto_row)
+            .children(upgrade_panel)
+            .children(upgrade_report)
             .children(rename)
             .child(
                 div()
@@ -190,5 +218,92 @@ impl Workspace {
 
         let _ = Mode::Xml;
         div().size_full().flex().child(left).child(center).child(right).into_any_element()
+    }
+
+    /// The upgrade's plan: each change on the way to the latest proto that
+    /// touches this map, then the button.
+    fn upgrade_plan(&self, text: &str, cx: &Context<Self>) -> AnyElement {
+        let up = pgm_xml::protos::upgrade(text);
+        let latest = latest_proto();
+        let body = if up.steps.is_empty() {
+            vec![label(format!("Nothing in this map changes meaning between {} and {latest}; only the proto number moves.", pgm_xml::protos::format(up.from))).into_any_element()]
+        } else {
+            Self::steps_view(&up.steps, false)
+        };
+        motion::enter(
+            div()
+                .id("upgrade-plan")
+                .flex()
+                .flex_col()
+                .gap(px(S3))
+                .child(div().flex().items_baseline().gap(px(S2)).child(h2(format!("To {latest}"))).child(label(format!("from {}", pgm_xml::protos::format(up.from)))))
+                .children(body)
+                .child(primary_button("do-upgrade", format!("Upgrade to {latest}")).on_click(cx.listener(|this, _, _, cx| this.upgrade_proto(cx)))),
+            "upgrade-plan",
+            6.,
+        )
+        .into_any_element()
+    }
+
+    /// After upgrading: what was fixed and what's left to check.
+    fn upgrade_report_view(up: &pgm_xml::protos::Upgrade, cx: &Context<Self>) -> AnyElement {
+        let checks: usize = up.steps.iter().map(|s| s.check.len()).sum();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(S3))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(S2))
+                    .child(h2("Upgraded").flex_1())
+                    .child(theme::icon_button("upgrade-report-close", "close").tooltip(|_, cx| cx.new(|_| Tooltip("Dismiss".into())).into()).on_click(cx.listener(|this, _, _, cx| {
+                        this.upgrade_report = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(label(if checks == 0 { format!("From proto {}. Nothing needs checking.", pgm_xml::protos::format(up.from)) } else { format!("From proto {}. Check {} below.", pgm_xml::protos::format(up.from), if checks == 1 { "the item" } else { "the items" }) }))
+            .children(Self::steps_view(&up.steps, true))
+            .into_any_element()
+    }
+
+    /// Each change: its version and title, what was (or will be) fixed, and
+    /// what needs a look.
+    fn steps_view(steps: &[pgm_xml::protos::Step], done: bool) -> Vec<AnyElement> {
+        let item = |ok: bool, text: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(S2))
+                .child(div().pt(px(2.)).child(icon(if ok { "check" } else { "warning" }, 13.).text_color(color(if ok { theme::ACCENT } else { theme::WARN }))))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).text_color(color(theme::INK_2)).child(theme::code_text(&text)))
+        };
+        steps
+            .iter()
+            .map(|s| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().flex().items_start().gap(px(S2)).child(mono(pgm_xml::protos::format(s.version)).flex_none().line_height(px(18.)).text_size(px(12.)).text_color(color(theme::INK_3))).child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).font_weight(gpui::FontWeight::MEDIUM).child(s.title)))
+                    .children(s.fixed.iter().map(|f| item(true, if done { f.clone() } else { {
+                        // The plan says what will happen; the report, what did.
+                        let (first, rest) = f.split_once(' ').unwrap_or((f.as_str(), ""));
+                        let now = match first {
+                            "Moved" => "Moves",
+                            "Marked" => "Marks",
+                            "Changed" => "Changes",
+                            "Renamed" => "Renames",
+                            "Kept" => "Keeps",
+                            "Gave" => "Gives",
+                            other => other,
+                        };
+                        format!("{now} {rest}")
+                    } })))
+                    .children(s.check.iter().map(|c| item(false, c.clone())))
+                    .into_any_element()
+            })
+            .collect()
     }
 }

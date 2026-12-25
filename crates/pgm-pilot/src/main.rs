@@ -12,6 +12,9 @@ mod mojang;
 mod ui_prefs;
 mod panels;
 mod recent;
+mod recovery;
+mod crash;
+mod updates;
 mod catalog;
 mod map_prefs;
 mod dates;
@@ -36,6 +39,7 @@ actions!(app, [Quit]);
 fn main() {
     // GPUI reports setup problems (such as missing text rendering) through `log`.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    crash::install_hook();
     // Each world named on the command line opens in its own tab.
     let start: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
 
