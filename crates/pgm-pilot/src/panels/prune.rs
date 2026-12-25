@@ -101,7 +101,6 @@ impl Workspace {
                     .flex_col()
                     .gap(px(2.))
                     .child(h2("Select").px(px(S2)).pb(px(S1)))
-                    .child(self.prune_tool_choice(&map, cx))
                     .child(map_action("near", "frame", "Keep near regions".into(), "Keep every chunk within 2 of a bounded region").on_click(cx.listener(|this, _, _, cx| {
                         if let Some(m) = this.map() {
                             if !m.update(cx, |m, cx| m.keep_near_regions(2, cx)) {
@@ -150,11 +149,12 @@ impl Workspace {
             .min_w(px(0.))
             .relative()
             .child(map.clone())
+            .child(self.prune_tools(&map, cx))
             .child(
                 div()
                     .absolute()
-                    .top(px(S3))
-                    .left(px(S3))
+                    .top(px(12.))
+                    .left(px(64.))
                     .flex()
                     .items_center()
                     .gap(px(S4))
@@ -205,25 +205,42 @@ impl Workspace {
         div().size_full().flex().child(left).child(center).child(right).into_any_element()
     }
 
-    /// Brush (click or drag to flip chunks) or Lasso (draw a loop).
-    fn prune_tool_choice(&self, map: &gpui::Entity<crate::map_view::MapView>, cx: &mut Context<Self>) -> gpui::Div {
+    /// Brush (click or drag to flip chunks) or Lasso (draw a loop): a palette on
+    /// the map, like the 3D view's tools.
+    fn prune_tools(&self, map: &gpui::Entity<crate::map_view::MapView>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let lasso = map.read(cx).lasso;
-        let pick = |id: &'static str, text: &'static str, on: bool, value: bool, map: gpui::Entity<crate::map_view::MapView>| {
-            theme::chip(id, text, on).on_click(move |_, _, cx| {
-                map.update(cx, |m, cx| {
-                    m.lasso = value;
-                    cx.notify();
-                })
-            })
+        let tool = |id: &'static str, name: &'static str, tip: &'static str, on: bool, value: bool| {
+            let map = map.clone();
+            div()
+                .id(id)
+                .size(px(36.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::R))
+                .cursor_pointer()
+                .when(on, |d| d.bg(color(theme::ACCENT_FILL)))
+                .when(!on, |d| d.hover(|s| s.bg(color(theme::RAISED_2))))
+                .active(|s| s.opacity(0.8))
+                .child(icon(name, 18.).text_color(color(if on { theme::ACCENT } else { theme::INK_2 })))
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.into())).into())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| map.update(cx, |m, cx| m.set_lasso(value, cx)))
         };
         div()
+            .id("prune-tools")
+            .absolute()
+            .top(px(12.))
+            .left(px(12.))
             .flex()
-            .items_center()
-            .gap(px(S1))
-            .px(px(S1))
-            .pb(px(S2))
-            .child(pick("prune-brush", "Brush", !lasso, false, map.clone()))
-            .child(pick("prune-lasso", "Lasso", lasso, true, map.clone()))
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(8.))
+            .p(px(4.))
+            .bg(theme::alpha(theme::SURFACE, 0.92))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tool("prune-brush", "brush", "Brush (B) · click or drag to flip chunks", !lasso, false))
+            .child(tool("prune-lasso", "lasso", "Lasso (L) · draw a loop to keep what's inside; ⇧ keeps more, ⌥ deletes", lasso, true))
     }
 
     pub fn export_pruned(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -11,6 +11,21 @@ use crate::theme::{self, S1, S2, S3, S4, S5, color, h1, h2, label, mono, plural,
 use crate::viewport::Tooltip;
 use crate::workspace::{Mode, Workspace};
 
+/// A tab in the XML view's header, underlined when it's showing.
+fn xml_tab(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(S3))
+        .cursor_pointer()
+        .when(on, |d| d.text_color(color(theme::INK)).child(div().absolute().bottom_0().left(px(S3)).right(px(S3)).h(px(2.)).rounded_full().bg(color(theme::ACCENT))))
+        .when(!on, |d| d.text_color(color(theme::INK_2)).hover(|s| s.text_color(color(theme::INK))))
+}
+
 /// The newest proto, as text.
 pub fn latest_proto() -> String {
     pgm_xml::protos::format(pgm_xml::protos::LATEST)
@@ -60,6 +75,9 @@ impl Workspace {
     pub fn render_xml(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.editor() else { return self.render_template_picker(cx) };
         let includes_list = self.includes_list(cx);
+        let changes = self.xml_changes.clone();
+        let showing_changes = self.xml_show_changes;
+        let changes_body = (showing_changes && self.include_view.is_none()).then(|| self.changes_view(&changes, cx));
         let ed = editor.read(cx);
         let doc = ed.doc();
         let meta = model::meta(doc);
@@ -131,14 +149,43 @@ impl Workspace {
                                 this.include_view = None;
                                 cx.notify();
                             }))),
+                        // map.xml, or what changed in it since it was opened.
                         None => d
-                            .child(mono("map.xml").text_size(px(12.)))
-                            .child(div().id("sync").size(px(16.)).flex().items_center().justify_center().child(div().size(px(6.)).rounded_full().bg(color(theme::ACCENT))).tooltip(move |_, cx| cx.new(|_| Tooltip(format!("In sync with the forms and 3D view · parsed in {micros} µs").into())).into())),
+                            .px(px(S1))
+                            .child(
+                                xml_tab("xml-tab-editor", !showing_changes)
+                                    .child(mono("map.xml").text_size(px(12.)))
+                                    .child(div().id("sync").size(px(16.)).flex().items_center().justify_center().child(div().size(px(6.)).rounded_full().bg(color(theme::ACCENT))).tooltip(move |_, cx| cx.new(|_| Tooltip(format!("In sync with the forms and 3D view · parsed in {micros} µs").into())).into()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.xml_show_changes = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                xml_tab("xml-tab-changes", showing_changes)
+                                    .child("Changes")
+                                    .when(changes.added > 0, |d| d.child(mono(format!("+{}", changes.added)).text_size(px(11.)).text_color(color(theme::ACCENT))))
+                                    .when(changes.removed > 0, |d| d.child(mono(format!("−{}", changes.removed)).text_size(px(11.)).text_color(color(theme::ERR))))
+                                    .tooltip(|_, cx| cx.new(|_| Tooltip("What changed in map.xml since you opened it".into())).into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.xml_show_changes = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .when(showing_changes && !changes.is_empty(), |d| {
+                                d.child(
+                                    theme::quiet_button("copy-diff", "copy", "Copy diff")
+                                        .tooltip(|_, cx| cx.new(|_| Tooltip("Copies the changes as a unified diff, to paste into a pull request or a message".into())).into())
+                                        .on_click(cx.listener(|this, _, _, cx| this.copy_diff(cx))),
+                                )
+                            }),
                     }),
             )
-            .child(div().flex_1().min_h(px(0.)).child(match &self.include_view {
-                Some((_, inc)) => inc.clone().into_any_element(),
-                None => editor.clone().into_any_element(),
+            .child(div().flex_1().min_h(px(0.)).child(match (&self.include_view, changes_body) {
+                (Some((_, inc)), _) => inc.clone().into_any_element(),
+                (None, Some(body)) => body,
+                (None, None) => editor.clone().into_any_element(),
             }));
 
         // Proto, rename (when the cursor is on an id), problems.
@@ -220,6 +267,81 @@ impl Workspace {
 
         let _ = Mode::Xml;
         div().size_full().flex().child(left).child(center).child(right).into_any_element()
+    }
+
+    /// The lines that changed since map.xml was opened, three lines of context
+    /// around each run; clicking one goes to it in the editor.
+    fn changes_view(&self, changes: &crate::diff::Changes, cx: &mut Context<Self>) -> AnyElement {
+        use crate::diff::Kind;
+        if changes.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(S2))
+                .bg(color(theme::BG))
+                .child(icon("check", 18.).text_color(color(theme::INK_3)))
+                .child(label("No changes since you opened map.xml"))
+                .into_any_element();
+        }
+        let num = |n: Option<usize>| mono(n.map(|n| n.to_string()).unwrap_or_default()).w(px(40.)).flex_none().pr(px(S2)).text_right().text_size(px(11.)).text_color(color(theme::INK_3));
+        let mut row_id = 0usize;
+        let hunks = changes.hunks.iter().enumerate().map(|(h, hunk)| {
+            let first = hunk.iter().find_map(|l| l.new.or(l.old)).unwrap_or(1);
+            let last = hunk.iter().rev().find_map(|l| l.new.or(l.old)).unwrap_or(first);
+            let head = div()
+                .flex()
+                .items_center()
+                .h(px(28.))
+                .px(px(S4))
+                .text_size(px(12.))
+                .text_color(color(theme::INK_3))
+                .when(h > 0, |d| d.border_t_1().border_color(color(theme::HAIRLINE)))
+                .child(if first == last { format!("Line {first}") } else { format!("Lines {first}–{last}") });
+            let rows = hunk.iter().map(|l| {
+                row_id += 1;
+                let (sign, bg, ink) = match l.kind {
+                    Kind::Same => (" ", None, theme::INK_2),
+                    Kind::Added => ("+", Some(theme::alpha(theme::ACCENT, 0.12)), theme::INK),
+                    Kind::Removed => ("−", Some(theme::alpha(theme::ERR, 0.12)), theme::INK),
+                };
+                let sign_ink = match l.kind {
+                    Kind::Added => theme::ACCENT,
+                    Kind::Removed => theme::ERR,
+                    Kind::Same => theme::INK_3,
+                };
+                let off = l.offset;
+                div()
+                    .id(("diff-line", row_id))
+                    .flex()
+                    .items_center()
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .when_some(bg, |d, bg| d.bg(bg))
+                    .hover(|s| s.bg(color(theme::RAISED)))
+                    .child(num(l.old))
+                    .child(num(l.new))
+                    .child(mono(sign).w(px(16.)).flex_none().text_size(px(12.)).text_color(color(sign_ink)))
+                    .child(mono(l.text.replace('\t', "    ")).flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_size(px(12.)).text_color(color(ink)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.xml_show_changes = false;
+                        this.reveal(off, w, cx);
+                    }))
+            });
+            div().flex().flex_col().child(head).children(rows).pb(px(S2))
+        });
+        div().id("xml-changes").size_full().overflow_y_scroll().bg(color(theme::BG)).children(hunks).into_any_element()
+    }
+
+    /// Copies what changed as a unified diff.
+    fn copy_diff(&mut self, cx: &mut Context<Self>) {
+        let (Some(p), Some(editor)) = (self.project(), self.editor()) else { return };
+        let text = crate::diff::unified(&p.original, editor.read(cx).text());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.message = Some(("Copied the changes as a diff".into(), false));
+        cx.notify();
     }
 
     /// The upgrade's plan: each change on the way to the latest proto that
@@ -397,6 +519,7 @@ impl Workspace {
             e
         });
         self.include_view = Some((id.to_string(), ed));
+        self.xml_show_changes = false;
         cx.notify();
     }
 

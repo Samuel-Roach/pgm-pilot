@@ -3,6 +3,7 @@
 //! `cargo run -p pgm-pilot [path/to/world]`
 
 mod editor;
+mod diff;
 mod includes;
 mod icons;
 mod line_input;

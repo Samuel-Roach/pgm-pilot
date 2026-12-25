@@ -124,6 +124,8 @@ pub struct Project {
     pub viewport: Entity<Viewport>,
     pub editor: Option<Entity<XmlEditor>>,
     pub xml_path: PathBuf,
+    /// map.xml as it was when opened (empty for a new one): what Changes compares with.
+    pub original: String,
     pub world_bytes: u64,
 }
 
@@ -187,6 +189,10 @@ pub struct Workspace {
     pub include_view: Option<(String, Entity<XmlEditor>)>,
     /// The public includes are being downloaded.
     pub includes_downloading: bool,
+    /// What changed in map.xml since it was opened.
+    pub xml_changes: std::sync::Arc<crate::diff::Changes>,
+    /// The XML view shows Changes, not the editor.
+    pub xml_show_changes: bool,
     pub show_suggestions: bool,
     /// The open section in Metadata & Modules: `info`, `teams` or a module tag.
     pub meta_section: String,
@@ -402,6 +408,8 @@ impl Workspace {
             includes: Default::default(),
             include_view: None,
             includes_downloading: false,
+            xml_changes: Default::default(),
+            xml_show_changes: false,
             upgrade_report: None,
             show_suggestions: false,
             meta_section: "info".into(),
@@ -613,7 +621,7 @@ impl Workspace {
         self.prefs = crate::map_prefs::MapPrefs::load(&world);
         let centre = self.prefs.center.map(|c| format!("{}, {}", regions::format_num(c[0]), regions::format_num(c[1]))).unwrap_or_default();
         self.center_input.update(cx, |i, cx| i.set_content(&centre, cx));
-        self.screen = Screen::Open(Box::new(Project { world, level, top, map, viewport, editor: None, xml_path, world_bytes: bytes }));
+        self.screen = Screen::Open(Box::new(Project { world, level, top, map, viewport, editor: None, xml_path, world_bytes: bytes, original: String::new() }));
         self.selection = None;
         self.attr_inputs.clear();
         self.team_inputs.clear();
@@ -680,6 +688,8 @@ impl Workspace {
     fn attach_editor(&mut self, text: String, dirty: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Open(project) = &mut self.screen else { return };
         let path = project.xml_path.clone();
+        // A template or a restore with no map.xml on disk starts from nothing.
+        project.original = if dirty { String::new() } else { text.clone() };
         let editor = cx.new(|cx| {
             let mut e = XmlEditor::new(text, Some(path), cx);
             e.dirty = dirty;
@@ -1029,6 +1039,9 @@ impl Workspace {
         self.refresh_includes(false, cx);
         let (Some(editor), Some(map), Some(viewport)) = (self.editor(), self.map(), self.viewport()) else { return };
         let ed = editor.read(cx);
+        if let Some(p) = self.project() {
+            self.xml_changes = std::sync::Arc::new(crate::diff::changes(&p.original, ed.text()));
+        }
         let doc = ed.doc();
         let shapes = model::shapes(doc);
         let objective_blocks = crate::catalog::objective_blocks(doc);
@@ -2122,6 +2135,14 @@ impl Render for Workspace {
                     this.region_context = None;
                     this.layers_open = false;
                     this.close_popup(cx);
+                }
+                // Prune's tools: B brush, L lasso (Prune has no text fields to type into).
+                let k = &e.keystroke;
+                if this.mode == Mode::Prune && !(k.modifiers.platform || k.modifiers.control || k.modifiers.alt) {
+                    if let ("b" | "l", Some(map)) = (k.key.as_str(), this.map()) {
+                        let on = k.key == "l";
+                        map.update(cx, |m, cx| m.set_lasso(on, cx));
+                    }
                 }
             }))
             .on_action(cx.listener(Self::save))

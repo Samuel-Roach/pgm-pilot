@@ -525,6 +525,14 @@ impl MapView {
     }
 }
 
+impl MapView {
+    /// Lasso (draw a loop) or brush (flip chunks under the pointer).
+    pub fn set_lasso(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.lasso = on;
+        cx.notify();
+    }
+}
+
 impl Render for MapView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hover = self.hover.map(|(x, z)| {

@@ -24,6 +24,7 @@ wgpu = { version = "31", default-features = false, features = ["metal", "dx12", 
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+similar = "2"
 
 # Sets the Dock icon when run straight from cargo (outside an .app bundle).
 [target.'cfg(target_os = "macos")'.dependencies]
