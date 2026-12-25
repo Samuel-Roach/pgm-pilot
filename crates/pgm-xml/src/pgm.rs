@@ -103,7 +103,9 @@ fn definition_namespace(doc: &Document, el: NodeId) -> Namespace {
 fn reference_element(doc: &Document, el: NodeId) -> Option<Namespace> {
     let node = doc.node(el);
     let data = node.element.as_ref()?;
-    let only_id = data.attrs.len() == 1 && doc.attr(el, "id").is_some();
+    // A spawn's `<region id="x" yaw="180"/>` still points at region x: the facing belongs to the spawn.
+    let facing = |a: &crate::syntax::Attr| matches!(doc.slice(a.name.clone()), "id" | "yaw" | "pitch" | "angle" | "safe");
+    let only_id = doc.attr(el, "id").is_some() && (data.attrs.len() == 1 || (doc.name(el) == Some("region") && data.attrs.iter().all(facing)));
     let empty = node.children.iter().all(|&c| doc.node(c).kind == NodeKind::Text && doc.slice(doc.node(c).range.clone()).trim().is_empty());
     if !(only_id && empty) {
         return None;
@@ -265,6 +267,14 @@ impl FeatureIndex {
         }
         dups
     }
+}
+
+/// Whether two elements sit in different `<if>`/`<unless>` branches, so a map
+/// can define the same id in each (one per variant) without a clash.
+pub fn in_separate_branches(doc: &Document, a: NodeId, b: NodeId) -> bool {
+    let branch = |e: NodeId| doc.ancestors(e).find(|&x| matches!(doc.name(x), Some("if" | "unless")));
+    let (x, y) = (branch(a), branch(b));
+    (x.is_some() || y.is_some()) && x != y
 }
 
 #[derive(Debug, PartialEq, Eq)]

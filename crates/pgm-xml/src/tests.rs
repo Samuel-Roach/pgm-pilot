@@ -506,3 +506,24 @@ fn regions_and_teams_are_filters_too() {
     let out = apply_edits(xml, &rename(&doc, Namespace::Team, "red-team", "reds").unwrap());
     assert!(out.contains("enter=\"deny(reds)\""), "{out}");
 }
+
+#[test]
+fn one_id_per_variant_is_not_a_clash() {
+    let xml = "<map>\n<if variant=\"default\"><constant id=\"dmg\">2</constant></if>\n<if variant=\"christmas\"><constant id=\"dmg\">1</constant></if>\n<filters><always id=\"x\"/><never id=\"x\"/></filters>\n</map>";
+    let doc = Document::parse(xml);
+    let index = FeatureIndex::build(&doc);
+    let real: Vec<_> = index.duplicates().into_iter().filter(|(a, b)| !crate::pgm::in_separate_branches(&doc, a.element, b.element)).map(|(a, _)| a.id.clone()).collect();
+    assert_eq!(real, ["x"]);
+}
+
+#[test]
+fn a_spawn_can_face_a_region_defined_elsewhere() {
+    let xml = "<map>\n<spawns><default><regions><region id=\"obs\" yaw=\"180\"/></regions></default></spawns>\n<regions><point id=\"obs\">0,10,0</point></regions>\n</map>";
+    let doc = Document::parse(xml);
+    let index = FeatureIndex::build(&doc);
+    assert!(index.duplicates().is_empty());
+    assert!(index.unresolved(false).is_empty());
+    let facings = crate::model::spawn_facings(&doc);
+    assert_eq!(facings.len(), 1);
+    assert_eq!(facings[0].2, 180.);
+}

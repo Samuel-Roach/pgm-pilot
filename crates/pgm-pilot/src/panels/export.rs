@@ -202,7 +202,7 @@ impl Workspace {
             Some(editor) => {
                 let ed = editor.read(cx);
                 let doc = ed.doc();
-                let problems = Self::problems(doc);
+                let problems = Self::problems(doc, &self.includes);
                 let index = FeatureIndex::build(doc);
                 let meta = model::meta(doc);
                 let errors = problems.iter().filter(|p| p.error).count();

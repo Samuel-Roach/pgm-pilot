@@ -484,7 +484,7 @@ impl Workspace {
         };
         let ed = editor.read(cx);
         let doc = ed.doc();
-        let problems = Self::problems(doc);
+        let problems = Self::problems(doc, &self.includes);
         let selected = self.resolve_selection(doc);
         let sync = match selected {
             Some(el) => {

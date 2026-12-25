@@ -307,6 +307,12 @@ pub struct Viewport {
     pub xray_choice: Option<std::collections::BTreeSet<String>>,
     /// The X-ray panel's block list is open.
     xray_open: bool,
+    /// X-ray shows only what the objectives are made of, not everything but the most common blocks.
+    pub xray_objectives: bool,
+    /// The blocks the map's objectives are made of (`red_wool`, `obsidian`), from map.xml.
+    objective_blocks: std::collections::BTreeSet<String>,
+    /// Where hills show who holds them: wool and the like show there in Objectives only.
+    objective_areas: Vec<Shape>,
     pub camera: Camera,
     /// Where to put the camera instead of framing the world (the map's last view).
     pub restore_camera: Option<[f32; 6]>,
@@ -372,6 +378,9 @@ impl Viewport {
             block_counts: None,
             xray_choice: None,
             xray_open: false,
+            xray_objectives: false,
+            objective_blocks: Default::default(),
+            objective_areas: Vec::new(),
             mesh: Some(mesh),
             camera: Camera::new(),
             preset: Preset::Free,
@@ -453,17 +462,36 @@ impl Viewport {
         let atlas = self.atlas.clone();
         let xray = self.look == Look::XRay;
         let (counts, choice) = (self.block_counts.clone(), self.xray_choice.clone());
+        let only = self.xray_objectives.then(|| self.objective_blocks.clone());
+        let limit = self.limit;
+        let boxes: Vec<([i32; 3], [i32; 3])> = if self.xray_objectives {
+            self.objective_areas
+                .iter()
+                .map(|s| {
+                    let (a, b) = shape_box(s, limit);
+                    (a.floor().as_ivec3().to_array(), (b.ceil().as_ivec3() - IVec3::ONE).max(a.floor().as_ivec3()).to_array())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let task = cx.background_spawn(async move {
             // Counting reads every block once, so it's done the first time and kept.
             let counts = match (xray, counts) {
                 (true, None) => Some(Arc::new(mesh::block_counts(&voxels))),
                 (_, c) => c,
             };
-            let hidden: Option<Vec<bool>> = xray.then(|| {
-                let set = choice.unwrap_or_else(|| counts.as_deref().map(|c| mesh::xray_auto(c)).unwrap_or_default());
-                voxels.names.iter().map(|n| set.contains(&mesh::block_name(n))).collect()
+            let hidden: Option<Vec<bool>> = xray.then(|| match &only {
+                // Objectives only: everything else goes.
+                Some(keep) => voxels.names.iter().map(|n| !keep.contains(&mesh::block_name(n))).collect(),
+                None => {
+                    let set = choice.unwrap_or_else(|| counts.as_deref().map(|c| mesh::xray_auto(c)).unwrap_or_default());
+                    voxels.names.iter().map(|n| set.contains(&mesh::block_name(n))).collect()
+                }
             });
-            (mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref()), counts)
+            // Hill displays: their colour blocks show, the same blocks elsewhere don't.
+            let reveal = (!boxes.is_empty()).then(|| mesh::Reveal { blocks: voxels.names.iter().map(|n| crate::catalog::colour_affected(&mesh::block_name(n))).collect(), boxes });
+            (mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref(), reveal.as_ref()), counts)
         });
         cx.spawn(async move |this, cx| {
             let (mesh, counts) = task.await;
@@ -484,7 +512,38 @@ impl Viewport {
     /// The blocks X-ray hides now: the chosen ones, else the most common
     /// (None until the blocks are counted).
     pub fn xray_hidden(&self) -> Option<std::collections::BTreeSet<String>> {
+        if self.xray_objectives {
+            let hills = !self.objective_areas.is_empty();
+            let shown = |name: &str| self.objective_blocks.contains(name) || (hills && crate::catalog::colour_affected(name));
+            return self.block_counts.as_deref().map(|c| c.iter().filter(|b| !shown(&b.name)).map(|b| b.name.clone()).collect());
+        }
         self.xray_choice.clone().or_else(|| self.block_counts.as_deref().map(|c| mesh::xray_auto(c)))
+    }
+
+    /// What the map's objectives are made of, from map.xml; X-ray follows when showing only them.
+    pub fn set_objective_blocks(&mut self, blocks: std::collections::BTreeSet<String>, areas: Vec<Shape>, cx: &mut Context<Self>) {
+        if self.objective_blocks == blocks && self.objective_areas == areas {
+            return;
+        }
+        self.objective_blocks = blocks;
+        self.objective_areas = areas;
+        if self.look == Look::XRay && self.xray_objectives {
+            self.rebuild_terrain(cx);
+        }
+        cx.notify();
+    }
+
+    /// Shows only the objectives' blocks in X-ray, or goes back to hiding the most common.
+    pub fn set_xray_objectives(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.xray_objectives == on {
+            return;
+        }
+        self.xray_objectives = on;
+        if self.look == Look::XRay {
+            self.rebuild_terrain(cx);
+        }
+        self.changed(cx);
+        cx.emit(ViewportEvent::LayersChanged);
     }
 
     /// Chooses what X-ray hides (`None` goes back to the most common blocks).
@@ -502,6 +561,9 @@ impl Viewport {
 
     /// Hides a block from X-ray, or shows it again.
     fn toggle_xray_block(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.xray_objectives {
+            return;
+        }
         let Some(mut set) = self.xray_hidden() else { return };
         if !set.remove(name) {
             set.insert(name.to_string());
@@ -514,7 +576,10 @@ impl Viewport {
         let hidden = self.xray_hidden().unwrap_or_default();
         let counts = self.block_counts.clone();
         let open = self.xray_open;
+        let only = self.xray_objectives;
         let summary = match &counts {
+            Some(_) if only && self.objective_blocks.is_empty() && self.objective_areas.is_empty() => "No objectives in map.xml".into(),
+            Some(c) if only => format!("Objectives only · {}", theme::plural(c.len() - hidden.len(), "block", "blocks")),
             Some(c) => format!("Hiding {} of {} blocks", hidden.len(), c.len()),
             None => "Counting blocks…".into(),
         };
@@ -538,7 +603,8 @@ impl Viewport {
         let mut body = div().flex().flex_col();
         if let (true, Some(counts)) = (open, counts) {
             let total: u64 = counts.iter().map(|c| c.count).sum::<u64>().max(1);
-            let rows = counts.iter().enumerate().map(|(i, c)| {
+            // Objectives only lists just what's shown; its choice comes from map.xml, not clicks.
+            let rows = counts.iter().enumerate().filter(|(_, c)| !only || !hidden.contains(&c.name)).map(|(i, c)| {
                 let off = hidden.contains(&c.name);
                 let name = c.name.clone();
                 let pct = c.count as f64 * 100. / total as f64;
@@ -554,23 +620,35 @@ impl Viewport {
                     .gap(px(theme::S2))
                     .h(px(26.))
                     .px(px(theme::S3))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color(theme::RAISED_2)))
+                    .when(!only, |d| d.cursor_pointer().hover(|s| s.bg(color(theme::RAISED_2))))
                     .when(off, |d| d.text_color(color(theme::INK_3)))
                     .when(!off, |d| d.text_color(color(theme::INK)))
                     .child(div().size(px(10.)).flex_none().rounded(px(2.)).bg(rgb3(c.color, if off { 0.35 } else { 1. })))
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_size(px(12.)).child(words))
                     .child(mono(share).text_size(px(11.)).text_color(color(theme::INK_3)))
-                    .child(icon(if off { "eye-off" } else { "eye" }, 14.).text_color(color(if off { theme::INK_3 } else { theme::INK_2 })))
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(if off { "Hidden · click to show".into() } else { "Shown · click to hide".into() })).into())
+                    .when(!only, |d| {
+                        d.child(icon(if off { "eye-off" } else { "eye" }, 14.).text_color(color(if off { theme::INK_3 } else { theme::INK_2 })))
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(if off { "Hidden · click to show".into() } else { "Shown · click to hide".into() })).into())
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_xray_block(&name, cx)))
             });
+            let choice = div()
+                .flex_none()
+                .flex()
+                .m(px(theme::S2))
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(theme::R))
+                .bg(color(theme::RAISED))
+                .child(theme::chip("xray-common", "Most common", !only).flex_1().justify_center().tooltip(|_, cx| cx.new(|_| Tooltip("Hide the blocks the map is mostly made of".into())).into()).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(|this, _, _, cx| this.set_xray_objectives(false, cx))))
+                .child(theme::chip("xray-objectives", "Objectives only", only).flex_1().justify_center().tooltip(|_, cx| cx.new(|_| Tooltip("Show only wool, monument and core blocks, and flags, as map.xml names them".into())).into()).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(|this, _, _, cx| this.set_xray_objectives(true, cx))));
             body = body
                 .border_t_1()
                 .border_color(color(theme::HAIRLINE))
+                .child(choice)
                 .child(div().id("xray-list").flex_1().min_h(px(0.)).max_h(px(300.)).overflow_y_scroll().py(px(4.)).children(rows))
-                .when(self.xray_choice.is_some(), |d| {
+                .when(self.xray_choice.is_some() && !only, |d| {
                     d.child(
                         div().flex_none().border_t_1().border_color(color(theme::HAIRLINE)).p(px(theme::S2)).child(
                             theme::quiet_button("xray-auto", "undo", "Hide the most common again")

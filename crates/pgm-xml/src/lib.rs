@@ -13,6 +13,7 @@ pub mod edit;
 pub mod highlight;
 pub mod model;
 pub mod pgm;
+pub mod includes;
 pub mod protos;
 pub mod recipes;
 pub mod regions;

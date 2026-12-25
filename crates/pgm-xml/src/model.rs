@@ -391,15 +391,26 @@ pub fn spawn_facings(doc: &Document) -> Vec<(NodeId, NodeId, f64, f64)> {
             std::iter::once(sp).chain(doc.ancestors(sp)).find_map(|e| doc.attr_value(e, attr)).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.)
         };
         let (yaw, pitch) = (angle("yaw"), angle("pitch"));
-        let mut shapes: Vec<NodeId> = doc.child_elements(sp).flat_map(|c| shapes_under(c)).collect();
+        let region_def = |id: &str| index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == id).map(|d| d.element);
+        for c in doc.child_elements(sp) {
+            out.extend(shapes_under(c).into_iter().map(|s| (s, sp, yaw, pitch)));
+        }
+        // `<region id="x" yaw="180"/>` anywhere in the spawn names a region defined elsewhere, facing its own way.
+        let r = doc.node(sp).range.clone();
+        let refs = doc.elements().filter(|&e| e != sp && doc.node(e).range.start >= r.start && doc.node(e).range.end <= r.end).filter(|&e| doc.name(e) == Some("region") && shape_of(doc, e).is_none() && doc.child_elements(e).next().is_none());
+        for c in refs.collect::<Vec<_>>() {
+            let Some(def) = doc.attr_value(c, "id").and_then(|id| region_def(id.trim())) else { continue };
+            let own = |attr: &str, fallback: f64| doc.attr_value(c, attr).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(fallback);
+            let (y, p) = (own("yaw", yaw), own("pitch", pitch));
+            out.extend(shapes_under(def).into_iter().map(|s| (s, sp, y, p)));
+        }
         if let Some(rid) = doc.attr_value(sp, "region") {
             for id in rid.split(',').map(str::trim) {
-                if let Some(d) = index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == id) {
-                    shapes.extend(shapes_under(d.element));
+                if let Some(def) = region_def(id) {
+                    out.extend(shapes_under(def).into_iter().map(|s| (s, sp, yaw, pitch)));
                 }
             }
         }
-        out.extend(shapes.into_iter().map(|s| (s, sp, yaw, pitch)));
     }
     out
 }

@@ -74,7 +74,9 @@ pub fn block_counts(v: &Voxels) -> Vec<BlockCount> {
 /// A palette name as X-ray lists it: no `minecraft:`, no block state.
 pub fn block_name(raw: &str) -> String {
     let n = raw.strip_prefix("minecraft:").unwrap_or(raw);
-    n.split('[').next().unwrap_or(n).to_string()
+    let n = n.split('[').next().unwrap_or(n);
+    // 1.8 slabs carry their half (`stone_brick_slab_top`): one slab either way.
+    n.strip_suffix("_top").or_else(|| n.strip_suffix("_bottom")).filter(|b| b.ends_with("_slab")).unwrap_or(n).to_string()
 }
 
 /// What X-ray hides until someone chooses: the blocks the map is mostly
@@ -176,11 +178,26 @@ fn corner_ao(v: &Voxels, solid: &dyn Fn(u16) -> bool, x: i32, y: i32, z: i32, fa
 /// Builds the mesh of every visible face: block models and textures when
 /// `atlas` is given, else flat-coloured cubes.
 pub fn build_terrain(v: &Voxels, atlas: Option<Arc<BlockTextures>>) -> TerrainMesh {
-    build_terrain_hiding(v, atlas, None)
+    build_terrain_hiding(v, atlas, None, None)
 }
 
 /// As `build_terrain`, treating the palette entries marked in `hidden` as air.
-pub fn build_terrain_hiding(v: &Voxels, atlas: Option<Arc<BlockTextures>>, hidden: Option<&[bool]>) -> TerrainMesh {
+/// Hidden blocks that show again inside some boxes: X-ray's hill displays,
+/// whose wool shows while the same wool elsewhere stays hidden.
+pub struct Reveal {
+    /// Per palette entry: may show inside a box.
+    pub blocks: Vec<bool>,
+    /// Inclusive block bounds, min and max.
+    pub boxes: Vec<([i32; 3], [i32; 3])>,
+}
+
+impl Reveal {
+    fn shows(&self, b: usize, x: i32, y: i32, z: i32) -> bool {
+        self.blocks.get(b).copied().unwrap_or(false) && self.boxes.iter().any(|(lo, hi)| (lo[0]..=hi[0]).contains(&x) && (lo[1]..=hi[1]).contains(&y) && (lo[2]..=hi[2]).contains(&z))
+    }
+}
+
+pub fn build_terrain_hiding(v: &Voxels, atlas: Option<Arc<BlockTextures>>, hidden: Option<&[bool]>, reveal: Option<&Reveal>) -> TerrainMesh {
     let hides = |b: usize| hidden.is_some_and(|h| h.get(b).copied().unwrap_or(false));
     let mut out = Out { vertices: Vec::new(), opaque: Vec::new(), translucent: Vec::new() };
     let kinds = &v.kinds;
@@ -215,11 +232,14 @@ pub fn build_terrain_hiding(v: &Voxels, atlas: Option<Arc<BlockTextures>>, hidde
                     continue;
                 }
                 let kind = kinds[b as usize];
-                if kind == RenderKind::Invisible || hides(b as usize) {
+                if kind == RenderKind::Invisible {
                     continue;
                 }
                 let (lx, lz, ly) = ((i & 15) as i32, ((i >> 4) & 15) as i32, (i >> 8) as i32);
                 let (x, y, z) = (cx * 16 + lx, base_y + ly, cz * 16 + lz);
+                if hides(b as usize) && !reveal.is_some_and(|r| r.shows(b as usize, x, y, z)) {
+                    continue;
+                }
                 let base = v.colors[b as usize];
                 let look: Option<&Look> = atlas.as_ref().and_then(|a| a.looks.get(b as usize).and_then(|l| l.as_deref()));
                 let cube = match look {
@@ -246,8 +266,9 @@ pub fn build_terrain_hiding(v: &Voxels, atlas: Option<Arc<BlockTextures>>, hidde
                         let visible = !flush
                             || match kind {
                                 RenderKind::Liquid => !solid(nb) && kinds[nb as usize] != RenderKind::Liquid,
-                                // See-through cubes (glass, leaves) hide the faces they share with their own kind.
-                                _ => !solid(nb) && (solid(b) || nb != b),
+                                // See-through cubes (glass, leaves) hide the faces they share with their own kind,
+                                // unless that neighbour isn't drawn (a revealed block beside the same block hidden).
+                                _ => !solid(nb) && (solid(b) || nb != b || (hides(b as usize) && !reveal.is_some_and(|r| r.shows(nb as usize, x + n[0], y + n[1], z + n[2])))),
                             };
                         if !visible {
                             continue;
@@ -597,10 +618,15 @@ mod tests {
         // X-ray takes the stone away: just the wool's six faces.
         let counts = block_counts(&v);
         assert_eq!(counts[0].name, "stone");
+        assert_eq!(block_name("spruce_slab_bottom"), "spruce_slab");
+        assert_eq!(block_name("minecraft:stone_brick_slab[type=top]"), "stone_brick_slab");
         let auto = xray_auto(&counts);
         assert!(auto.contains("stone") && !auto.iter().any(|n| n.contains("wool")), "{auto:?}");
         let hidden: Vec<bool> = v.names.iter().map(|n| auto.contains(&block_name(n))).collect();
-        assert_eq!(faces(&build_terrain_hiding(&v, None, Some(&hidden))), 6);
+        assert_eq!(faces(&build_terrain_hiding(&v, None, Some(&hidden), None)), 6);
+        // Hidden stone shows again inside a box: here one block beside the wool.
+        let reveal = Reveal { blocks: vec![false, true, false], boxes: vec![([0, 0, 0], [0, 0, 0])] };
+        assert_eq!(faces(&build_terrain_hiding(&v, None, Some(&hidden), Some(&reveal))), 12);
     }
 
     #[test]

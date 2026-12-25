@@ -15,6 +15,8 @@ pub struct UiPrefs {
     pub check_updates: bool,
     /// When that last happened, in seconds since 1970.
     pub last_update_check: u64,
+    /// A folder of PGM include files the user picked (`gapple-kill-reward.xml`…).
+    pub includes_dir: Option<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -23,7 +25,7 @@ fn yes() -> bool {
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        UiPrefs { dock_collapsed: false, check_updates: true, last_update_check: 0 }
+        UiPrefs { dock_collapsed: false, check_updates: true, last_update_check: 0, includes_dir: None }
     }
 }
 

@@ -181,6 +181,12 @@ pub struct Workspace {
     pub upgrade_open: bool,
     /// What the last proto upgrade did, shown until dismissed.
     pub upgrade_report: Option<pgm_xml::protos::Upgrade>,
+    /// The map's include files and where they were found.
+    pub includes: crate::includes::IncludeState,
+    /// An include shown read-only in the XML view, in place of map.xml.
+    pub include_view: Option<(String, Entity<XmlEditor>)>,
+    /// The public includes are being downloaded.
+    pub includes_downloading: bool,
     pub show_suggestions: bool,
     /// The open section in Metadata & Modules: `info`, `teams` or a module tag.
     pub meta_section: String,
@@ -393,6 +399,9 @@ impl Workspace {
             rename,
             rename_target: None,
             upgrade_open: false,
+            includes: Default::default(),
+            include_view: None,
+            includes_downloading: false,
             upgrade_report: None,
             show_suggestions: false,
             meta_section: "info".into(),
@@ -881,20 +890,34 @@ impl Workspace {
         doc.elements().find(|&e| doc.node(e).range.start == sel.start && doc.name(e) == Some(sel.kind.as_str()))
     }
 
-    pub fn problems(doc: &Document) -> Vec<Problem> {
+    pub fn problems(doc: &Document, includes: &crate::includes::IncludeState) -> Vec<Problem> {
         let index = FeatureIndex::build(doc);
-        let has_includes = doc.elements().any(|e| doc.name(e) == Some("include"));
+        // With every include found, references are checked against them too;
+        // with one missing, anything might be defined in it.
+        let unchecked = !includes.complete();
         let mut out: Vec<Problem> = doc.diagnostics.iter().map(|d| Problem { offset: d.range.start, message: d.message.clone(), error: d.severity == Severity::Error }).collect();
         let proto = pgm_xml::protos::of(doc);
         // Built-in ids are known in the protos that have them; in older ones they're "too new" below.
         // Old maps (before 1.4.0) name things with `name` and find teams by display name.
-        for r in index.unresolved(has_includes).into_iter().filter(|r| pgm_xml::protos::built_in_since(r.ns, &r.id).is_none() && !pgm_xml::protos::defined_the_old_way(doc, r.ns, &r.id)) {
+        let from_include = |r: &pgm_xml::pgm::Reference| {
+            let d = &includes.resolved;
+            d.defines(r.ns, &r.id) || (r.ns == Namespace::Filter && (d.defines(Namespace::Region, &r.id) || d.defines(Namespace::Team, &r.id)))
+        };
+        for r in index.unresolved(unchecked).into_iter().filter(|r| pgm_xml::protos::built_in_since(r.ns, &r.id).is_none() && !pgm_xml::protos::defined_the_old_way(doc, r.ns, &r.id) && !from_include(r)) {
             out.push(Problem { offset: r.range.start, message: format!("unknown {} `{}`", r.ns.label(), r.id), error: true });
+        }
+        // Missing includes are only worth saying when there is an includes folder to miss them from.
+        for r in &includes.requests {
+            if r.legacy {
+                out.push(Problem { offset: r.range.start, message: format!("PGM no longer reads `<include src>`; use `<include id=\"{}\"/>`", r.name.trim_end_matches(".xml")), error: false });
+            } else if !includes.folders.is_empty() && includes.resolved.missing.contains(&r.name) {
+                out.push(Problem { offset: r.range.start, message: format!("include `{}` isn't in your includes folder, so names it defines aren't checked", r.name), error: false });
+            }
         }
         for t in pgm_xml::protos::too_new(doc, &index) {
             out.push(Problem { offset: t.range.start, message: format!("{} (this map is proto {})", t.message, pgm_xml::protos::format(proto)), error: true });
         }
-        for (_, dup) in index.duplicates() {
+        for (_, dup) in index.duplicates().into_iter().filter(|(a, b)| !pgm_xml::pgm::in_separate_branches(doc, a.element, b.element)) {
             out.push(Problem { offset: dup.range.start, message: format!("{} `{}` is defined twice", dup.ns.label(), dup.id), error: true });
         }
         out.sort_by_key(|p| p.offset);
@@ -902,6 +925,14 @@ impl Workspace {
     }
 
     // --- Sync --------------------------------------------------------------
+
+    /// Works out the map's includes again (all of it when `force`, as after
+    /// choosing or downloading an includes folder).
+    pub fn refresh_includes(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (Some(editor), Some(world)) = (self.editor(), self.project().map(|p| p.world.clone())) else { return };
+        let doc = editor.read(cx).doc();
+        self.includes.refresh(doc, Some(&world), force);
+    }
 
     // --- Crash recovery ----------------------------------------------------
 
@@ -995,10 +1026,13 @@ impl Workspace {
     /// Everything that reads the XML refreshes here, after every edit or cursor move.
     pub fn doc_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule_autosave(cx);
+        self.refresh_includes(false, cx);
         let (Some(editor), Some(map), Some(viewport)) = (self.editor(), self.map(), self.viewport()) else { return };
         let ed = editor.read(cx);
         let doc = ed.doc();
         let shapes = model::shapes(doc);
+        let objective_blocks = crate::catalog::objective_blocks(doc);
+        let objective_areas = crate::catalog::hill_display_shapes(doc);
         let colors: HashMap<String, [u8; 3]> = model::team_colors(doc).into_iter().map(|(t, c)| (t, model::chat_color(&c))).collect();
         let selected = self.resolve_selection(doc);
         let meta = model::meta(doc);
@@ -1082,6 +1116,7 @@ impl Workspace {
         viewport.update(cx, |v, cx| {
             v.set_overlay(shapes, colors, selected, cx);
             v.set_facings(facings, cx);
+            v.set_objective_blocks(objective_blocks, objective_areas, cx);
             let at = center.unwrap_or_else(|| v.world_center());
             v.set_center_mark(Some(at), cx);
         });
@@ -1192,6 +1227,8 @@ impl Workspace {
     /// Shows an offset in the XML: the dock in Regions mode, else XML mode.
     pub fn reveal(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editor() else { return };
+        // Offsets are in map.xml: leave an include being read.
+        self.include_view = None;
         if self.mode == Mode::Regions {
             self.dock = DockTab::Xml;
             editor.update(cx, |e, cx| e.reveal_range(offset..offset, cx));
@@ -1709,7 +1746,10 @@ impl Workspace {
         self.outline_collapsed = v.collapsed.iter().cloned().collect();
         // Before the view, so X-ray builds once with the saved choice.
         if let Some(vp) = self.viewport() {
-            vp.update(cx, |vp, _| vp.xray_choice = v.xray_hidden.as_ref().map(|h| h.iter().cloned().collect()));
+            vp.update(cx, |vp, _| {
+                vp.xray_choice = v.xray_hidden.as_ref().map(|h| h.iter().cloned().collect());
+                vp.xray_objectives = v.xray_objectives.unwrap_or(false);
+            });
         }
         if let Some(view) = v.mode.as_deref().and_then(|m| View::ALL.into_iter().find(|x| x.label() == m)) {
             self.set_view(view, cx);
@@ -1745,6 +1785,7 @@ impl Workspace {
             slice_max: vp.map(|v| v.slice_max),
             camera: vp.and_then(|v| v.placed_camera()).or(self.view_saved.camera),
             objectives: vp.map(|v| v.layers.objectives),
+            xray_objectives: vp.map(|v| v.xray_objectives).filter(|on| *on),
             xray_hidden: vp.and_then(|v| v.xray_choice.as_ref().map(|h| h.iter().cloned().collect())),
         }
     }
@@ -1889,7 +1930,7 @@ impl Workspace {
             Some(e) => {
                 let e = e.read(cx);
                 let m = model::meta(e.doc());
-                (m.name.unwrap_or_else(|| "Untitled".into()), e.dirty, Self::problems(e.doc()).len(), e.can_undo(), e.can_redo())
+                (m.name.unwrap_or_else(|| "Untitled".into()), e.dirty, Self::problems(e.doc(), &self.includes).len(), e.can_undo(), e.can_redo())
             }
             None => (world_name, false, 0, false, false),
         };

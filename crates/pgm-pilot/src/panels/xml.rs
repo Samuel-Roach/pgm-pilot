@@ -59,14 +59,14 @@ impl Workspace {
 
     pub fn render_xml(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.editor() else { return self.render_template_picker(cx) };
+        let includes_list = self.includes_list(cx);
         let ed = editor.read(cx);
         let doc = ed.doc();
         let meta = model::meta(doc);
         let index = FeatureIndex::build(doc);
-        let problems = Self::problems(doc);
+        let problems = Self::problems(doc, &self.includes);
         let cursor_el = doc.element_at(ed.cursor());
         let active: Vec<_> = cursor_el.into_iter().chain(cursor_el.into_iter().flat_map(|e| doc.ancestors(e))).collect();
-        let includes: Vec<String> = doc.elements().filter(|&e| doc.name(e) == Some("include")).filter_map(|e| doc.attr_value(e, "id").or_else(|| doc.attr_value(e, "src")).map(|v| v.into_owned())).collect();
 
         let outline = pgm::outline(doc).into_iter().enumerate().map(|(i, item)| {
             let on = active.contains(&item.element);
@@ -100,21 +100,7 @@ impl Workspace {
             .pb(px(S4))
             .flex()
             .flex_col()
-            .when(!includes.is_empty(), |d| {
-                d.child(heading("Includes")).children(includes.into_iter().map(|name| {
-                    div()
-                        .id(SharedString::from(format!("inc-{name}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(S2))
-                        .h(px(26.))
-                        .px(px(S4))
-                        .text_color(color(theme::INK_2))
-                        .child(icon("lock", 12.).text_color(color(theme::INK_3)))
-                        .child(mono(name).text_size(px(12.)))
-                        .tooltip(|_, cx| cx.new(|_| Tooltip("Read-only: includes are shared files".into())).into())
-                }))
-            })
+            .children(includes_list.map(|list| div().flex().flex_col().child(heading("Includes")).child(list)))
             .child(heading("Outline"))
             .children(outline);
 
@@ -134,10 +120,26 @@ impl Workspace {
                     .bg(color(theme::SURFACE))
                     .border_b_1()
                     .border_color(color(theme::HAIRLINE))
-                    .child(mono("map.xml").text_size(px(12.)))
-                    .child(div().id("sync").size(px(16.)).flex().items_center().justify_center().child(div().size(px(6.)).rounded_full().bg(color(theme::ACCENT))).tooltip(move |_, cx| cx.new(|_| Tooltip(format!("In sync with the forms and 3D view · parsed in {micros} µs").into())).into())),
+                    .map(|d| match &self.include_view {
+                        // An include: its name, that it can't be changed, and the way back.
+                        Some((id, _)) => d
+                            .child(icon("lock", 12.).text_color(color(theme::INK_3)))
+                            .child(mono(format!("{id}.xml")).text_size(px(12.)))
+                            .child(label("Read-only: a shared include"))
+                            .child(div().flex_1())
+                            .child(theme::quiet_button("back-to-map", "close", "Back to map.xml").on_click(cx.listener(|this, _, _, cx| {
+                                this.include_view = None;
+                                cx.notify();
+                            }))),
+                        None => d
+                            .child(mono("map.xml").text_size(px(12.)))
+                            .child(div().id("sync").size(px(16.)).flex().items_center().justify_center().child(div().size(px(6.)).rounded_full().bg(color(theme::ACCENT))).tooltip(move |_, cx| cx.new(|_| Tooltip(format!("In sync with the forms and 3D view · parsed in {micros} µs").into())).into())),
+                    }),
             )
-            .child(div().flex_1().min_h(px(0.)).child(editor.clone()));
+            .child(div().flex_1().min_h(px(0.)).child(match &self.include_view {
+                Some((_, inc)) => inc.clone().into_any_element(),
+                None => editor.clone().into_any_element(),
+            }));
 
         // Proto, rename (when the cursor is on an id), problems.
         let proto = meta.proto.clone().unwrap_or_else(|| "none (1.0.0)".into());
@@ -305,5 +307,135 @@ impl Workspace {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The map's includes, found or not, and where they're looked for.
+    fn includes_list(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let inc = &self.includes;
+        let found = &inc.resolved.includes;
+        if inc.requests.is_empty() && found.is_empty() {
+            return None;
+        }
+        let row = |key: String, name: String, ic: &'static str, tint: u32, note: Option<&'static str>, tip: String, open: bool, cx: &mut Context<Self>| {
+            let id = name.clone();
+            let showing = self.include_view.as_ref().is_some_and(|(v, _)| *v == name);
+            div()
+                .id(SharedString::from(key))
+                .flex()
+                .items_center()
+                .gap(px(S2))
+                .h(px(26.))
+                .mx(px(S2))
+                .px(px(S2))
+                .rounded(px(theme::R))
+                .text_size(px(12.))
+                .when(showing, |d| d.bg(color(theme::RAISED_2)).text_color(color(theme::INK)))
+                .when(!showing, |d| d.text_color(color(theme::INK_2)))
+                .when(open, |d| d.cursor_pointer().hover(|s| s.bg(color(theme::RAISED)).text_color(color(theme::INK))))
+                .child(icon(ic, 12.).text_color(color(tint)))
+                .child(mono(name).flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_size(px(12.)))
+                .children(note.map(|n| div().flex_none().text_size(px(11.)).text_color(color(theme::INK_3)).child(n)))
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone().into())).into())
+                .when(open, |d| d.on_click(cx.listener(move |this, _, _, cx| this.open_include(&id, cx))))
+        };
+        let mut list = div().flex().flex_col();
+        // The map's own, in its order; then what they and global bring in.
+        for (i, r) in inc.requests.iter().enumerate() {
+            let key = format!("inc-{i}");
+            list = list.child(if r.legacy {
+                row(key, r.name.clone(), "warning", theme::WARN, None, "PGM no longer reads includes by file; use <include id=\"…\"/>".into(), false, cx)
+            } else if let Some(f) = found.iter().find(|f| f.id == r.name) {
+                row(key, r.name.clone(), "lock", theme::INK_3, None, format!("{} · click to read it", f.path.display()), true, cx)
+            } else {
+                row(key, r.name.clone(), "warning", theme::WARN, None, "Not in your includes folder: names it defines aren't checked".into(), false, cx)
+            });
+        }
+        for (i, f) in found.iter().filter(|f| f.nested).enumerate() {
+            let (note, tip) = if f.id == "global" { (Some("every map"), "PGM adds global.xml to every map") } else { (Some("nested"), "Pulled in by another include") };
+            list = list.child(row(format!("inc-n-{i}"), f.id.clone(), "lock", theme::INK_3, note, format!("{tip} · {} · click to read it", f.path.display()), true, cx));
+        }
+        // Where they come from, and how to get them when there's nowhere yet.
+        let home = std::env::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
+        let source = match inc.folders.first() {
+            Some(d) => format!("From {}", d.display().to_string().replacen(&home, "~", 1)),
+            None => "No includes folder yet".into(),
+        };
+        let downloading = self.includes_downloading;
+        let has_download = crate::includes::downloaded().is_some_and(|d| inc.folders.contains(&d));
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(S1))
+                .px(px(S4))
+                .pt(px(S2))
+                .child(div().text_size(px(11.)).text_color(color(theme::INK_3)).child(source))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(S1))
+                        .ml(px(-6.))
+                        .child(theme::quiet_button("inc-choose", "folder-plain", "Choose…").tooltip(|_, cx| cx.new(|_| Tooltip("Pick a folder of include files, such as a maps repository's includes folder".into())).into()).on_click(cx.listener(|this, _, w, cx| this.choose_includes_folder(w, cx))))
+                        .child(
+                            theme::quiet_button("inc-download", "download", if downloading { "Downloading…" } else if has_download { "Update" } else { "Download" })
+                                .tooltip(|_, cx| cx.new(|_| Tooltip(format!("Download the public includes from github.com/{} to ~/.pgm-pilot/includes", crate::includes::PUBLIC_REPO).into())).into())
+                                .when(!downloading, |d| d.on_click(cx.listener(|this, _, _, cx| this.download_includes(cx)))),
+                        ),
+                ),
+        );
+        Some(list)
+    }
+
+    /// Shows an include in place of map.xml, read-only.
+    pub fn open_include(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(inc) = self.includes.resolved.includes.iter().find(|i| i.id == id) else { return };
+        let (text, path) = (inc.text.clone(), inc.path.clone());
+        let ed = cx.new(|cx| {
+            let mut e = crate::editor::XmlEditor::new(text, Some(path), cx);
+            e.read_only = true;
+            e
+        });
+        self.include_view = Some((id.to_string(), ed));
+        cx.notify();
+    }
+
+    fn choose_includes_folder(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use as includes folder".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        let mut prefs = crate::ui_prefs::load();
+                        prefs.includes_dir = Some(dir.clone());
+                        crate::ui_prefs::save(&prefs);
+                        this.refresh_includes(true, cx);
+                        let n = std::fs::read_dir(&dir).map(|it| it.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "xml")).count()).unwrap_or(0);
+                        this.message = Some(if n == 0 { (format!("{} has no .xml include files", dir.display()), true) } else { (format!("Includes from {} ({})", dir.display(), plural(n, "file", "files")), false) });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn download_includes(&mut self, cx: &mut Context<Self>) {
+        self.includes_downloading = true;
+        cx.notify();
+        let task = cx.background_spawn(async move { crate::includes::download() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.includes_downloading = false;
+                this.refresh_includes(true, cx);
+                this.message = Some(match result {
+                    Ok(n) => (format!("Downloaded {} from {}", plural(n, "include", "includes"), crate::includes::PUBLIC_REPO), false),
+                    Err(e) => (format!("Couldn't download the includes: {e:#}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

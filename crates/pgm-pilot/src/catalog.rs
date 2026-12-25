@@ -214,3 +214,123 @@ mod tests {
         assert_eq!(search_materials("spruce pl", 3).first().map(|m| m.name.as_str()), Some("wood:1"));
     }
 }
+
+/// The block names (as X-ray lists them, `red_wool`) a PGM material stands
+/// for: `wool:14` is red wool; `stained glass` with no data is every colour.
+pub fn material_blocks(material: &str) -> Vec<String> {
+    let snake = |s: &str| s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    if let Some(label) = variant_label(material) {
+        return vec![snake(&label)];
+    }
+    let base = material.split(':').next().unwrap_or(material).trim().to_ascii_lowercase().replace('_', " ");
+    static MAP: OnceLock<Vec<(&'static str, Vec<(u8, String)>)>> = OnceLock::new();
+    if let Some((_, all)) = MAP.get_or_init(variants).iter().find(|(b, _)| *b == base) {
+        return all.iter().map(|(_, l)| snake(l)).collect();
+    }
+    let id = crate::textures::modern_id(&base);
+    // Beds come in every colour now; a 1.8 bed is any of them.
+    if id.ends_with("_bed") {
+        return COLOURS.iter().map(|c| format!("{}_bed", snake(c))).collect();
+    }
+    vec![id]
+}
+
+/// A dye colour as PGM writes it (`light blue`, `silver`) in block-name form.
+fn dye(color: &str) -> String {
+    match color.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+        "silver" => "light_gray".into(),
+        c => c.to_string(),
+    }
+}
+
+/// The blocks a map's objectives are made of: its wools, what its monuments
+/// and cores are built from, and its flags' banners. X-ray's "Objectives
+/// only" shows just these.
+pub fn objective_blocks(doc: &pgm_xml::Document) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    // An attribute set on the element or on its module (`<destroyables materials=…>`).
+    let inherited = |el: pgm_xml::NodeId, attr: &str| std::iter::once(el).chain(doc.ancestors(el)).find_map(|e| doc.attr_value(e, attr).map(|v| v.into_owned()));
+    for el in doc.elements() {
+        match doc.name(el) {
+            Some("wool") => {
+                if let Some(c) = doc.attr_value(el, "color") {
+                    out.insert(format!("{}_wool", dye(&c)));
+                }
+            }
+            Some("destroyable") => {
+                for m in inherited(el, "materials").unwrap_or_default().split([';', ',']).filter(|m| !m.trim().is_empty()) {
+                    out.extend(material_blocks(m));
+                }
+            }
+            // Cores are obsidian unless they say otherwise.
+            Some("core") => out.extend(material_blocks(&inherited(el, "material").unwrap_or_else(|| "obsidian".into()))),
+            Some("flag") => {
+                if let Some(c) = inherited(el, "color") {
+                    out.insert(format!("{}_banner", dye(&c)));
+                    out.insert(format!("{}_wall_banner", dye(&c)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod objective_tests {
+    use super::*;
+
+    #[test]
+    fn objectives_name_their_blocks() {
+        assert_eq!(material_blocks("wool:14"), ["red_wool"]);
+        assert_eq!(material_blocks("ender stone"), ["end_stone"]);
+        assert_eq!(material_blocks("gold block"), ["gold_block"]);
+        assert_eq!(material_blocks("stained glass").len(), 16);
+        assert!(material_blocks("bed_block").contains(&"red_bed".to_string()));
+        let doc = pgm_xml::Document::parse("<map><wools><wool color=\"light blue\"/><wool color=\"silver\"/></wools><destroyables materials=\"emerald block\"><destroyable/></destroyables><cores><core/></cores><flags><flag color=\"red\"/></flags></map>");
+        let got: Vec<_> = objective_blocks(&doc).into_iter().collect();
+        assert_eq!(got, ["emerald_block", "light_blue_wool", "light_gray_wool", "obsidian", "red_banner", "red_wall_banner"]);
+    }
+
+    #[test]
+    fn hills_show_their_displays() {
+        let doc = pgm_xml::Document::parse("<map><regions><cuboid id=\"a-progress\" min=\"0,0,0\" max=\"4,1,4\"/><union id=\"a-captured\"><cuboid min=\"10,0,0\" max=\"12,1,2\"/><cylinder base=\"20,0,0\" radius=\"2\" height=\"1\"/></union></regions><control-points><control-point id=\"a\" capture=\"x\" progress=\"a-progress\" captured=\"a-captured\"/></control-points></map>");
+        assert_eq!(hill_display_shapes(&doc).len(), 3);
+        assert!(colour_affected("red_wool") && colour_affected("lime_stained_glass_pane") && !colour_affected("terracotta") && !colour_affected("red_glazed_terracotta"));
+    }
+}
+
+/// Blocks PGM recolours to show who holds a hill (its default `visual-materials`):
+/// wool, carpet, terracotta, stained glass and panes, concrete, banners.
+pub fn colour_affected(block: &str) -> bool {
+    ["_wool", "_carpet", "_terracotta", "_stained_glass", "_stained_glass_pane", "_concrete", "_concrete_powder", "_banner", "_wall_banner"].iter().any(|s| block.ends_with(s)) && !block.contains("glazed")
+}
+
+/// The regions where hills and control points show their progress and owner
+/// (`progress=`, `captured=`, or `<progress>`/`<captured>` inside them).
+pub fn hill_display_shapes(doc: &pgm_xml::Document) -> Vec<pgm_xml::model::Shape> {
+    use pgm_xml::pgm::{FeatureIndex, Namespace};
+    let index = FeatureIndex::build(doc);
+    let shapes = pgm_xml::model::shapes(doc);
+    let within = |el: pgm_xml::NodeId| {
+        let r = doc.node(el).range.clone();
+        shapes.iter().filter(move |s| {
+            let q = &doc.node(s.element).range;
+            q.start >= r.start && q.end <= r.end
+        })
+    };
+    let mut out = Vec::new();
+    for el in doc.elements().filter(|&e| matches!(doc.name(e), Some("control-point" | "hill"))) {
+        for attr in ["progress", "captured"] {
+            if let Some(id) = doc.attr_value(el, attr) {
+                if let Some(d) = index.definitions.iter().find(|d| d.ns == Namespace::Region && d.id == id.trim()) {
+                    out.extend(within(d.element).map(|s| s.shape));
+                }
+            }
+        }
+        for c in doc.child_elements(el).filter(|&c| matches!(doc.name(c), Some("progress" | "captured"))) {
+            out.extend(within(c).map(|s| s.shape));
+        }
+    }
+    out
+}

@@ -82,6 +82,8 @@ pub struct XmlEditor {
     pub path: Option<std::path::PathBuf>,
     pub parse_micros: u128,
     pub dirty: bool,
+    /// Shown, selected and copied from, never changed: an include file.
+    pub read_only: bool,
 }
 
 impl XmlEditor {
@@ -106,6 +108,7 @@ impl XmlEditor {
             path,
             parse_micros: 0,
             dirty: false,
+            read_only: false,
         };
         ed.set_text_internal(text);
         ed
@@ -143,6 +146,9 @@ impl XmlEditor {
 
     /// Replaces a range, as typing does. Records undo.
     fn replace(&mut self, range: Range<usize>, new_text: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.undo.push(self.snapshot());
         self.redo.clear();
         let mut text = String::with_capacity(self.text.len() + new_text.len());
@@ -167,7 +173,7 @@ impl XmlEditor {
     /// Like [`apply_edits`](Self::apply_edits), but only starts a new undo
     /// step when `new_step` is true, so a drag in the 3D view undoes in one go.
     pub fn apply_edits_grouped(&mut self, edits: &[TextEdit], new_step: bool, cx: &mut Context<Self>) {
-        if edits.is_empty() {
+        if edits.is_empty() || self.read_only {
             return;
         }
         if new_step || self.undo.is_empty() {
@@ -392,7 +398,7 @@ impl XmlEditor {
     }
 
     pub fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.undo.pop() {
+        if let Some(s) = self.undo.pop().filter(|_| !self.read_only) {
             self.redo.push(self.snapshot());
             self.set_text_internal(s.text);
             self.selected = s.selected;
@@ -401,7 +407,7 @@ impl XmlEditor {
         }
     }
     pub fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.redo.pop() {
+        if let Some(s) = self.redo.pop().filter(|_| !self.read_only) {
             self.undo.push(self.snapshot());
             self.set_text_internal(s.text);
             self.selected = s.selected;
@@ -535,7 +541,7 @@ impl EntityInputHandler for XmlEditor {
     ) {
         let range = r.as_ref().map(|r| self.range_from_utf16(r)).or(self.marked.clone()).unwrap_or(self.selected.clone());
         self.replace(range.clone(), new_text, cx);
-        self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.marked = (!new_text.is_empty() && !self.read_only).then(|| range.start..range.start + new_text.len());
     }
     fn bounds_for_range(&mut self, r: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
