@@ -334,6 +334,18 @@ pub fn field_row(name: impl Into<SharedString>, control: impl IntoElement) -> Di
 }
 
 /// A form row with a label column `w` wide: every form row is built from this.
+/// Like [`labelled`], but the control runs to the panel's edge: for panels
+/// whose fields have no remove button, such as the 3D view's inspector.
+pub fn labelled_wide(name: impl Into<SharedString>, w: f32, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(S3))
+        .min_h(px(CONTROL_H + 4.))
+        .child(field_label(name, w))
+        .child(div().flex_1().min_w(px(0.)).min_h(px(CONTROL_H + 4.)).flex().items_center().child(div().flex_1().min_w(px(0.)).child(control)))
+}
+
 pub fn labelled(name: impl Into<SharedString>, w: f32, control: impl IntoElement) -> Div {
     // The label sits on the control's first line, even when the control wraps.
     div()
@@ -356,7 +368,9 @@ pub fn field_label(name: impl Into<SharedString>, w: f32) -> Div {
 pub fn sentence(name: &str) -> String {
     let t = name.replace(['-', '_'], " ");
     let mut c = t.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    let t = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    // "id" is an abbreviation: ID, as in "Lend ID".
+    t.split(' ').map(|w| if w.eq_ignore_ascii_case("id") { "ID" } else { w }).collect::<Vec<_>>().join(" ")
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {

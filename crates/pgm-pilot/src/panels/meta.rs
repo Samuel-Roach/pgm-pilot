@@ -408,7 +408,7 @@ impl Workspace {
                 .gap(px(S2))
                 .text_size(px(12.))
                 .text_color(color(theme::INK_3))
-                .child(div().w(px(110.)).child("Id"))
+                .child(div().w(px(110.)).child("ID"))
                 .child(div().flex_1().min_w(px(80.)).child("Name"))
                 .child(div().w(px(150.)).child("Colour"))
                 .child(div().w(px(theme::NUM_W)).child("Max"))

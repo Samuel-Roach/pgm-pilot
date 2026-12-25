@@ -44,6 +44,10 @@ pub struct ViewPrefs {
     pub slice_max: Option<i32>,
     /// Target x, y, z, yaw, pitch, distance.
     pub camera: Option<[f32; 6]>,
+    /// The Objectives layer (kept apart from `layers` so older files still read).
+    pub objectives: Option<bool>,
+    /// The blocks X-ray hides, when chosen by hand (otherwise the most common).
+    pub xray_hidden: Option<Vec<String>>,
 }
 
 fn file(world: &Path) -> Option<PathBuf> {

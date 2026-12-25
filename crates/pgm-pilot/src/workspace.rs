@@ -81,11 +81,11 @@ pub enum View {
     Height,
     Schematic,
     XRay,
-    Chunks,
 }
 
 impl View {
-    pub const ALL: [View; 6] = [View::Render, View::Map, View::Height, View::Schematic, View::XRay, View::Chunks];
+    /// In the Layers picker's order: the 3D views, then the flat ones.
+    pub const ALL: [View; 5] = [View::Render, View::Schematic, View::XRay, View::Map, View::Height];
     pub fn label(self) -> &'static str {
         match self {
             View::Render => "Render",
@@ -93,7 +93,6 @@ impl View {
             View::Height => "Height",
             View::Schematic => "Schematic",
             View::XRay => "X-ray",
-            View::Chunks => "Chunks",
         }
     }
     pub fn is_3d(self) -> bool {
@@ -158,6 +157,8 @@ pub struct Workspace {
     pub view: View,
     pub dock: DockTab,
     pub layers_open: bool,
+    /// The Layers button is being pressed, so the open panel doesn't take it as a click outside.
+    pub layers_button_down: bool,
     pub selection: Option<Selection>,
     pub attr_inputs: Vec<(String, Entity<LineInput>)>,
     pub bound_inputs: Vec<Entity<LineInput>>,
@@ -376,6 +377,7 @@ impl Workspace {
             view: View::Render,
             dock: DockTab::Xml,
             layers_open: false,
+            layers_button_down: false,
             selection: None,
             attr_inputs: Vec::new(),
             bound_inputs,
@@ -1562,7 +1564,7 @@ impl Workspace {
                 (format!("Renamed {} `{old}` to `{new}` in {}", ns.label(), plural(n, "place", "places")), false)
             }
             Err(RenameError::AlreadyExists) => (format!("A {} called `{new}` already exists", ns.label()), true),
-            Err(RenameError::InvalidId) => ("Ids can't be empty or contain quotes, <, >, & or commas".into(), true),
+            Err(RenameError::InvalidId) => ("IDs can't be empty or contain quotes, <, >, & or commas".into(), true),
             Err(RenameError::NotFound) => (format!("`{old}` is used but never defined, so there's nothing to rename"), true),
         });
         cx.notify();
@@ -1705,13 +1707,18 @@ impl Workspace {
     fn restore_view(&mut self, cx: &mut Context<Self>) {
         let v = self.prefs.view.clone();
         self.outline_collapsed = v.collapsed.iter().cloned().collect();
+        // Before the view, so X-ray builds once with the saved choice.
+        if let Some(vp) = self.viewport() {
+            vp.update(cx, |vp, _| vp.xray_choice = v.xray_hidden.as_ref().map(|h| h.iter().cloned().collect()));
+        }
         if let Some(view) = v.mode.as_deref().and_then(|m| View::ALL.into_iter().find(|x| x.label() == m)) {
             self.set_view(view, cx);
         }
         if let Some(vp) = self.viewport() {
             vp.update(cx, |vp, cx| {
                 if let Some([regions, labels, labels_selected, spawns, grid]) = v.layers {
-                    vp.set_layers(crate::viewport::Layers { regions, labels, labels_selected, spawns, grid }, cx);
+                    let objectives = v.objectives.unwrap_or(true);
+                    vp.set_layers(crate::viewport::Layers { regions, labels, labels_selected, spawns, grid, objectives }, cx);
                 }
                 if let Some(y) = v.slice_max {
                     vp.slice_max = y.clamp(vp.y_range.0, vp.y_range.1);
@@ -1737,6 +1744,8 @@ impl Workspace {
             }),
             slice_max: vp.map(|v| v.slice_max),
             camera: vp.and_then(|v| v.placed_camera()).or(self.view_saved.camera),
+            objectives: vp.map(|v| v.layers.objectives),
+            xray_hidden: vp.and_then(|v| v.xray_choice.as_ref().map(|h| h.iter().cloned().collect())),
         }
     }
 
@@ -1785,7 +1794,6 @@ impl Workspace {
 fn view_mode(view: View) -> ViewMode {
     match view {
         View::Height => ViewMode::Height,
-        View::Chunks => ViewMode::Chunks,
         _ => ViewMode::Surface,
     }
 }
@@ -2067,10 +2075,11 @@ impl Render for Workspace {
             // Escape closes an open menu (an add menu, a picker, a row's ⋯) before
             // anything else sees it: a text field keeps its text, the 3D view its selection.
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && (this.module_popup.is_some() || this.module_context.is_some() || this.region_context.is_some()) {
+                if e.keystroke.key == "escape" && (this.module_popup.is_some() || this.module_context.is_some() || this.region_context.is_some() || this.layers_open) {
                     cx.stop_propagation();
                     this.module_context = None;
                     this.region_context = None;
+                    this.layers_open = false;
                     this.close_popup(cx);
                 }
             }))

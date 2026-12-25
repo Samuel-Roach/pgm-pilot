@@ -136,11 +136,24 @@ pub struct Layers {
     pub labels_selected: bool,
     pub spawns: bool,
     pub grid: bool,
+    /// Wool rooms, monuments, cores, flags and hills: shown apart from other regions.
+    pub objectives: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { regions: true, labels: true, labels_selected: false, spawns: true, grid: false }
+        Layers { regions: true, labels: true, labels_selected: false, spawns: true, grid: false, objectives: true }
+    }
+}
+
+impl Layers {
+    /// Whether a shape is drawn: objectives by their own layer, then points as spawns, the rest as regions.
+    pub fn shows(&self, s: &MapShape) -> bool {
+        match (s.role, &s.shape) {
+            (Role::Objective, _) => self.objectives,
+            (_, Shape::Point(_)) => self.spawns,
+            _ => self.regions,
+        }
     }
 }
 
@@ -288,6 +301,12 @@ pub struct Viewport {
     atlas_on_gpu: bool,
     /// Bumped per terrain rebuild, so only the newest one is shown.
     rebuild_n: usize,
+    /// The world's blocks by how common they are, counted the first time X-ray is on.
+    pub block_counts: Option<Arc<Vec<mesh::BlockCount>>>,
+    /// The blocks X-ray hides, if someone has chosen; otherwise the most common ones.
+    pub xray_choice: Option<std::collections::BTreeSet<String>>,
+    /// The X-ray panel's block list is open.
+    xray_open: bool,
     pub camera: Camera,
     /// Where to put the camera instead of framing the world (the map's last view).
     pub restore_camera: Option<[f32; 6]>,
@@ -350,6 +369,9 @@ impl Viewport {
             atlas: mesh.atlas.clone(),
             atlas_on_gpu: false,
             rebuild_n: 0,
+            block_counts: None,
+            xray_choice: None,
+            xray_open: false,
             mesh: Some(mesh),
             camera: Camera::new(),
             preset: Preset::Free,
@@ -430,13 +452,25 @@ impl Viewport {
         let voxels = self.voxels.clone();
         let atlas = self.atlas.clone();
         let xray = self.look == Look::XRay;
+        let (counts, choice) = (self.block_counts.clone(), self.xray_choice.clone());
         let task = cx.background_spawn(async move {
-            let hidden: Option<Vec<bool>> = xray.then(|| voxels.names.iter().map(|n| mesh::xray_hides(n)).collect());
-            mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref())
+            // Counting reads every block once, so it's done the first time and kept.
+            let counts = match (xray, counts) {
+                (true, None) => Some(Arc::new(mesh::block_counts(&voxels))),
+                (_, c) => c,
+            };
+            let hidden: Option<Vec<bool>> = xray.then(|| {
+                let set = choice.unwrap_or_else(|| counts.as_deref().map(|c| mesh::xray_auto(c)).unwrap_or_default());
+                voxels.names.iter().map(|n| set.contains(&mesh::block_name(n))).collect()
+            });
+            (mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref()), counts)
         });
         cx.spawn(async move |this, cx| {
-            let mesh = task.await;
+            let (mesh, counts) = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.block_counts.is_none() {
+                    this.block_counts = counts;
+                }
                 if this.rebuild_n == n {
                     this.mesh_faces = (mesh.indices.len() + mesh.translucent.len()) / 6;
                     this.mesh = Some(mesh);
@@ -445,6 +479,123 @@ impl Viewport {
             });
         })
         .detach();
+    }
+
+    /// The blocks X-ray hides now: the chosen ones, else the most common
+    /// (None until the blocks are counted).
+    pub fn xray_hidden(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.xray_choice.clone().or_else(|| self.block_counts.as_deref().map(|c| mesh::xray_auto(c)))
+    }
+
+    /// Chooses what X-ray hides (`None` goes back to the most common blocks).
+    pub fn set_xray_choice(&mut self, choice: Option<std::collections::BTreeSet<String>>, cx: &mut Context<Self>) {
+        if self.xray_choice == choice {
+            return;
+        }
+        self.xray_choice = choice;
+        if self.look == Look::XRay {
+            self.rebuild_terrain(cx);
+        }
+        self.changed(cx);
+        cx.emit(ViewportEvent::LayersChanged);
+    }
+
+    /// Hides a block from X-ray, or shows it again.
+    fn toggle_xray_block(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(mut set) = self.xray_hidden() else { return };
+        if !set.remove(name) {
+            set.insert(name.to_string());
+        }
+        self.set_xray_choice(Some(set), cx);
+    }
+
+    /// While X-ray is on: what it hides, with a list of the world's blocks to change that.
+    fn xray_panel(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let hidden = self.xray_hidden().unwrap_or_default();
+        let counts = self.block_counts.clone();
+        let open = self.xray_open;
+        let summary = match &counts {
+            Some(c) => format!("Hiding {} of {} blocks", hidden.len(), c.len()),
+            None => "Counting blocks…".into(),
+        };
+        let head = div()
+            .id("xray-head")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::S2))
+            .h(px(32.))
+            .px(px(theme::S3))
+            .cursor_pointer()
+            .child(div().font_weight(gpui::FontWeight::MEDIUM).child("X-ray"))
+            .child(div().flex_1().text_size(px(12.)).text_color(color(theme::INK_2)).child(summary))
+            .child(motion::chevron(SharedString::from(format!("xray-chev-{open}")), open, color(theme::INK_3)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.xray_open = !this.xray_open;
+                cx.notify();
+            }));
+        let mut body = div().flex().flex_col();
+        if let (true, Some(counts)) = (open, counts) {
+            let total: u64 = counts.iter().map(|c| c.count).sum::<u64>().max(1);
+            let rows = counts.iter().enumerate().map(|(i, c)| {
+                let off = hidden.contains(&c.name);
+                let name = c.name.clone();
+                let pct = c.count as f64 * 100. / total as f64;
+                let share = if pct >= 1. { format!("{pct:.0}%") } else if pct >= 0.1 { format!("{pct:.1}%") } else { "<0.1%".into() };
+                let mut words = c.name.replace('_', " ");
+                if let Some(first) = words.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                div()
+                    .id(("xray-block", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::S2))
+                    .h(px(26.))
+                    .px(px(theme::S3))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(theme::RAISED_2)))
+                    .when(off, |d| d.text_color(color(theme::INK_3)))
+                    .when(!off, |d| d.text_color(color(theme::INK)))
+                    .child(div().size(px(10.)).flex_none().rounded(px(2.)).bg(rgb3(c.color, if off { 0.35 } else { 1. })))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_size(px(12.)).child(words))
+                    .child(mono(share).text_size(px(11.)).text_color(color(theme::INK_3)))
+                    .child(icon(if off { "eye-off" } else { "eye" }, 14.).text_color(color(if off { theme::INK_3 } else { theme::INK_2 })))
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(if off { "Hidden · click to show".into() } else { "Shown · click to hide".into() })).into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_xray_block(&name, cx)))
+            });
+            body = body
+                .border_t_1()
+                .border_color(color(theme::HAIRLINE))
+                .child(div().id("xray-list").flex_1().min_h(px(0.)).max_h(px(300.)).overflow_y_scroll().py(px(4.)).children(rows))
+                .when(self.xray_choice.is_some(), |d| {
+                    d.child(
+                        div().flex_none().border_t_1().border_color(color(theme::HAIRLINE)).p(px(theme::S2)).child(
+                            theme::quiet_button("xray-auto", "undo", "Hide the most common again")
+                                .tooltip(|_, cx| cx.new(|_| Tooltip("Go back to hiding the blocks the map is mostly made of".into())).into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.set_xray_choice(None, cx))),
+                        ),
+                    )
+                });
+        }
+        // The column it may fill stops above the Layers button; a long list scrolls.
+        div().absolute().left(px(68.)).top(px(16.)).bottom(px(96.)).w(px(260.)).flex().flex_col().child(
+            div()
+                .id("xray-panel")
+                .max_h(gpui::relative(1.))
+                .flex()
+                .flex_col()
+                .rounded(px(theme::R))
+                .overflow_hidden()
+                .bg(theme::alpha(theme::SURFACE, 0.92))
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(head)
+                .child(body.flex_1().min_h(px(0.))),
+        )
+        .into_any_element()
     }
 
     /// 0: every label, 1: only the selected region's, 2: none.
@@ -610,7 +761,7 @@ impl Viewport {
         let near_point = self
             .shapes
             .iter()
-            .filter(|s| matches!(s.shape, Shape::Point(_)) && self.layers.spawns)
+            .filter(|s| matches!(s.shape, Shape::Point(_)) && self.layers.shows(s))
             .filter_map(|s| {
                 let Shape::Point(q) = s.shape else { return None };
                 let sp = self.screen(Vec3::new(q[0] as f32, q[1] as f32 + 0.9, q[2] as f32))?;
@@ -621,12 +772,9 @@ impl Viewport {
         if let Some((_, el)) = near_point {
             return Some(el);
         }
-        if !self.layers.regions {
-            return None;
-        }
         self.shapes
             .iter()
-            .filter(|s| !matches!(s.shape, Shape::Point(_)))
+            .filter(|s| !matches!(s.shape, Shape::Point(_)) && self.layers.shows(s))
             .filter_map(|s| {
                 let (a, b) = shape_box(&s.shape, self.limit);
                 ray_box(o, d, a, b)?;
@@ -1029,7 +1177,7 @@ impl Viewport {
         order.sort_by(|a, b| vol(b).total_cmp(&vol(a)));
         for s in order {
             let is_point = matches!(s.shape, Shape::Point(_));
-            if (is_point && !self.layers.spawns) || (!is_point && !self.layers.regions) {
+            if !self.layers.shows(s) {
                 continue;
             }
             let selected = self.selected == Some(s.element);
@@ -1485,6 +1633,7 @@ impl Render for Viewport {
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_labels(cx))),
                     )
             })
+            .when(self.look == Look::XRay, |d| d.child(self.xray_panel(cx)))
             // Y-slice.
             .child(
                 panel(div().absolute().right(px(16.)).top(px(60.)).bottom(px(56.)).w(px(44.)).rounded(px(theme::R)).py(px(8.)).flex().flex_col().items_center().gap(px(6.)))
@@ -1652,8 +1801,7 @@ impl Element for ViewportElement {
 
         if view.layers.labels {
             for s in &view.shapes {
-                let is_point = matches!(s.shape, Shape::Point(_));
-                if (is_point && !view.layers.spawns) || (!is_point && !view.layers.regions) {
+                if !view.layers.shows(s) {
                     continue;
                 }
                 let Some(id) = s.id.clone() else { continue };

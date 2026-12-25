@@ -131,7 +131,6 @@ fn thumb(view: View) -> gpui::Div {
         View::Height => (0x182c62, [0x248c60, 0xd6c454, 0x248c60, 0xfafafa, 0x248c60, 0xd6c454]),
         View::Schematic => (0x0b0d10, [0x3b424c, 0x2c3139, 0x3b424c, 0xef6f6c, 0x3b424c, 0x5fcf8f]),
         View::XRay => (0x3f5fbf, [0x3f5fbf, 0xc8c8c8, 0x3f5fbf, 0xd8d8d8, 0x993333, 0x3f5fbf]),
-        View::Chunks => (0x0e1012, [0x2a3a31, 0x2a3a31, 0x3a1f22, 0x2a3a31, 0x2a3a31, 0x2a3a31]),
     };
     div().size_full().bg(color(bg)).p(px(6.)).flex().flex_wrap().gap(px(3.)).children(cells.map(|c| div().w(px(16.)).h(px(12.)).rounded(px(2.)).bg(color(c))))
 }
@@ -355,8 +354,11 @@ impl Workspace {
                 .cursor_pointer()
                 .child(div().flex_1().child(thumb(next)))
                 .child(div().flex().items_center().justify_center().gap(px(4.)).bg(theme::alpha(theme::BG, 0.75)).text_size(px(11.)).font_weight(FontWeight::MEDIUM).py(px(3.)).child(icon("layers", 12.).text_color(color(theme::INK))).child("Layers"))
+                // Seen before the open panel's click-outside, which would close it only for this click to open it again.
+                .capture_any_mouse_down(cx.listener(|this, _, _, _| this.layers_button_down = true))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.layers_button_down = false;
                     this.layers_open = !this.layers_open;
                     cx.notify();
                 }))
@@ -430,6 +432,13 @@ impl Workspace {
                 .gap(px(theme::S4))
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.layers_button_down) {
+                        return;
+                    }
+                    this.layers_open = false;
+                    cx.notify();
+                }))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(div().grid().grid_cols(3).gap(px(10.)).children(views))
                 .child(theme::hairline())
@@ -440,11 +449,12 @@ impl Workspace {
                             .grid_cols(2)
                             .gap_x(px(theme::S4))
                             .child(toggle("ov-regions", "Regions", layers.regions, |l| l.regions = !l.regions, cx))
-                            .child(toggle("ov-labels", "Labels", layers.labels, |l| l.labels = !l.labels, cx))
-                            .child(toggle("ov-spawns", "Spawns & points", layers.spawns, |l| l.spawns = !l.spawns, cx))
-                            .child(toggle("ov-grid", "Chunk grid", layers.grid, |l| l.grid = !l.grid, cx)),
+                            .child(toggle("ov-objectives", "Objectives", layers.objectives, |l| l.objectives = !l.objectives, cx))
+                            .child(toggle("ov-spawns", "Spawns & points", layers.spawns, |l| l.spawns = !l.spawns, cx)),
                     ),
                 )
+                .child(theme::hairline())
+                .child(toggle("ov-grid", "Chunk grid", layers.grid, |l| l.grid = !l.grid, cx))
                 .child(theme::hairline())
                 .child(div().flex().flex_wrap().p(px(2.)).gap(px(2.)).rounded(px(theme::R)).bg(color(theme::RAISED)).children(cams))
                 .child(theme::hairline())
@@ -744,7 +754,7 @@ impl Workspace {
             // Role.
             let role = s.role;
             let team = s.team.clone();
-            let mut role_box = div().flex().flex_col().child(theme::labelled(
+            let mut role_box = div().flex().flex_col().child(theme::labelled_wide(
                 "Role",
                 theme::PANEL_LABEL_W,
                 div().flex().items_center().gap(px(theme::S2)).child(div().child(role_name(role))).when_some(team.clone(), |d, t| d.child(theme::swatch(rgb3(rgb, 1.))).child(mono(t).text_size(px(12.)).text_color(color(theme::INK_2)))),
@@ -784,7 +794,7 @@ impl Workspace {
             let mut attrs = div().flex().flex_col();
             // The id has its own row below.
             for (name, inp) in self.attr_inputs.iter().filter(|(n, _)| n != "id") {
-                attrs = attrs.child(theme::labelled(theme::sentence(name), theme::PANEL_LABEL_W, div().flex_1().child(inp.clone())));
+                attrs = attrs.child(theme::labelled_wide(theme::sentence(name), theme::PANEL_LABEL_W, inp.clone()));
             }
             if self.attr_inputs.is_empty() {
                 if let Some(t) = doc.simple_text(el) {
@@ -799,7 +809,7 @@ impl Workspace {
             let ns = index.definitions.iter().find(|d| d.element == el).map(|d| d.ns).unwrap_or(Namespace::Region);
             let refs: Vec<_> = index.uses_of(ns, i);
             let tip = SharedString::from(format!("Enter renames it in all {}", plural(refs.len() + 1, "place", "places")));
-            props = props.child(div().id("id-row").child(theme::labelled("Id", theme::PANEL_LABEL_W, div().flex_1().child(self.id_input.clone()))).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()));
+            props = props.child(div().id("id-row").child(theme::labelled_wide("ID", theme::PANEL_LABEL_W, self.id_input.clone())).tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()));
             panel = panel.child(std::mem::replace(&mut props, div()));
             let mut list = div().flex().flex_col();
             for (k, r) in refs.iter().take(12).enumerate() {

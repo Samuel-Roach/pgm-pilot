@@ -125,6 +125,24 @@ impl Voxels {
         }
     }
 
+    /// How many of each palette entry the world holds (index 0, air, is left at 0).
+    pub fn block_counts(&self) -> Vec<u64> {
+        let mut counts = vec![0u64; self.names.len()];
+        for chunk in self.chunks.values() {
+            for section in chunk.sections.iter().flatten() {
+                for &b in section.iter() {
+                    if let Some(c) = counts.get_mut(b as usize) {
+                        *c += 1;
+                    }
+                }
+            }
+        }
+        if let Some(air) = counts.first_mut() {
+            *air = 0;
+        }
+        counts
+    }
+
     pub fn kind(&self, block: u16) -> RenderKind {
         self.kinds[block as usize]
     }

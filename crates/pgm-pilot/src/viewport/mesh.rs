@@ -40,15 +40,62 @@ pub struct TerrainMesh {
     pub atlas: Option<Arc<BlockTextures>>,
 }
 
-/// Blocks the X-ray view hides: the natural stone and earth that fill a map,
-/// so builds, tunnels and wool rooms inside it show. Builders' blocks stay.
-pub fn xray_hides(name: &str) -> bool {
-    let n = name.strip_prefix("minecraft:").unwrap_or(name);
-    let n = n.split('[').next().unwrap_or(n);
-    matches!(
-        n,
-        "stone" | "granite" | "diorite" | "andesite" | "deepslate" | "tuff" | "calcite" | "dirt" | "coarse_dirt" | "rooted_dirt" | "grass_block" | "podzol" | "mycelium" | "sand" | "red_sand" | "gravel" | "netherrack" | "bedrock"
-    )
+/// One kind of block in the world and how much of it there is, for X-ray.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockCount {
+    /// The block's name without `minecraft:` or a block state.
+    pub name: String,
+    pub count: u64,
+    pub color: [u8; 3],
+}
+
+/// The world's blocks, most common first, with block states counted together.
+pub fn block_counts(v: &Voxels) -> Vec<BlockCount> {
+    let per_entry = v.block_counts();
+    let mut by_name: Vec<BlockCount> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, &count) in per_entry.iter().enumerate() {
+        let name = block_name(&v.names[i]);
+        if count == 0 || matches!(name.as_str(), "air" | "cave_air" | "void_air") {
+            continue;
+        }
+        match at.get(&name) {
+            Some(&k) => by_name[k].count += count,
+            None => {
+                at.insert(name.clone(), by_name.len());
+                by_name.push(BlockCount { name, count, color: v.colors.get(i).copied().unwrap_or([128, 128, 128]) });
+            }
+        }
+    }
+    by_name.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    by_name
+}
+
+/// A palette name as X-ray lists it: no `minecraft:`, no block state.
+pub fn block_name(raw: &str) -> String {
+    let n = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    n.split('[').next().unwrap_or(n).to_string()
+}
+
+/// What X-ray hides until someone chooses: the blocks the map is mostly
+/// made of, whatever they are. The most common go first, each at least 2% of
+/// the world, until four fifths of it is hidden. Wool stays: it's usually
+/// what people are looking for.
+pub fn xray_auto(counts: &[BlockCount]) -> std::collections::BTreeSet<String> {
+    let total: u64 = counts.iter().map(|c| c.count).sum();
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut so_far = 0u64;
+    for c in counts {
+        if total == 0 || so_far * 5 >= total * 4 || c.count * 50 < total {
+            break;
+        }
+        if c.name.ends_with("_wool") || c.name == "wool" {
+            continue;
+        }
+        hidden.insert(c.name.clone());
+        so_far += c.count;
+    }
+    hidden
 }
 
 /// The six face directions: normal, and the two in-plane axes (u, v) whose
@@ -548,8 +595,23 @@ mod tests {
         // Normally only the cube's outside shows: 6 sides of 16×16.
         assert_eq!(faces(&build_terrain(&v, None)), 6 * 256);
         // X-ray takes the stone away: just the wool's six faces.
-        let hidden: Vec<bool> = v.names.iter().map(|n| xray_hides(n)).collect();
+        let counts = block_counts(&v);
+        assert_eq!(counts[0].name, "stone");
+        let auto = xray_auto(&counts);
+        assert!(auto.contains("stone") && !auto.iter().any(|n| n.contains("wool")), "{auto:?}");
+        let hidden: Vec<bool> = v.names.iter().map(|n| auto.contains(&block_name(n))).collect();
         assert_eq!(faces(&build_terrain_hiding(&v, None, Some(&hidden))), 6);
-        assert!(xray_hides("minecraft:grass_block") && !xray_hides("minecraft:end_stone") && !xray_hides("minecraft:stone_bricks"));
+    }
+
+    #[test]
+    fn xray_hides_what_a_map_is_mostly_made_of() {
+        let c = |name: &str, count: u64| BlockCount { name: name.into(), count, color: [0; 3] };
+        // A built map: quartz and stone bricks make most of it; the details stay.
+        let built = [c("quartz_block", 500), c("stone_bricks", 300), c("red_wool", 120), c("glass", 50), c("oak_planks", 20), c("gold_block", 10)];
+        let auto = xray_auto(&built);
+        assert_eq!(auto.into_iter().collect::<Vec<_>>(), ["quartz_block", "stone_bricks"]);
+        // Small amounts are never hidden, however many there are.
+        assert!(xray_auto(&[c("a", 10), c("b", 10)]).len() == 2);
+        assert!(xray_auto(&[c("a", 1000), c("b", 10)]).len() == 1);
     }
 }
