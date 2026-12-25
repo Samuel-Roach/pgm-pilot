@@ -476,6 +476,7 @@ impl Viewport {
             Vec::new()
         };
         let task = cx.background_spawn(async move {
+            let t = std::time::Instant::now();
             // Counting reads every block once, so it's done the first time and kept.
             let counts = match (xray, counts) {
                 (true, None) => Some(Arc::new(mesh::block_counts(&voxels))),
@@ -491,7 +492,9 @@ impl Viewport {
             });
             // Hill displays: their colour blocks show, the same blocks elsewhere don't.
             let reveal = (!boxes.is_empty()).then(|| mesh::Reveal { blocks: voxels.names.iter().map(|n| crate::catalog::colour_affected(&mesh::block_name(n))).collect(), boxes });
-            (mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref(), reveal.as_ref()), counts)
+            let mesh = mesh::build_terrain_hiding(&voxels, atlas, hidden.as_deref(), reveal.as_ref());
+            log::info!("rebuilt the 3D mesh in {:?} ({}k faces)", t.elapsed(), (mesh.indices.len() + mesh.translucent.len()) / 6000);
+            (mesh, counts)
         });
         cx.spawn(async move |this, cx| {
             let (mesh, counts) = task.await;

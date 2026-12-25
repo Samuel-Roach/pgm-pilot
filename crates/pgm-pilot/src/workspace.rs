@@ -561,11 +561,24 @@ impl Workspace {
         cx.notify();
         let world = path.clone();
         let task = cx.background_spawn(async move {
+            let t = std::time::Instant::now();
             let level = read_level_dat(&world.join("level.dat")).ok();
             let top = render_top_down(&world)?;
+            let t_top = t.elapsed();
             let voxels = load_voxels(&world)?;
+            let t_voxels = t.elapsed();
             let atlas = crate::block_textures::load(&voxels.names).map(Arc::new);
             let mesh = build_terrain(&voxels, atlas);
+            let faces = (mesh.indices.len() + mesh.translucent.len()) / 6;
+            log::info!(
+                "opened {}: {} chunks; map {:?}, blocks {:?}, textures and mesh {:?} ({}k faces)",
+                world.display(),
+                top.chunks.len(),
+                t_top,
+                t_voxels - t_top,
+                t.elapsed() - t_voxels,
+                faces / 1000
+            );
             let xml = if fresh { None } else { std::fs::read_to_string(world.join("map.xml")).ok() };
             let bytes = dir_size(&world);
             anyhow::Ok((level, top, voxels, mesh, xml, bytes))
@@ -1035,6 +1048,12 @@ impl Workspace {
 
     /// Everything that reads the XML refreshes here, after every edit or cursor move.
     pub fn doc_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = std::time::Instant::now();
+        self.doc_changed_inner(window, cx);
+        log::info!("map.xml change reached the views in {:?}", t.elapsed());
+    }
+
+    fn doc_changed_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule_autosave(cx);
         self.refresh_includes(false, cx);
         let (Some(editor), Some(map), Some(viewport)) = (self.editor(), self.map(), self.viewport()) else { return };

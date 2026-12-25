@@ -21,6 +21,8 @@ Rust 1.100+. macOS is the tested platform so far.
 
 Checks: `cargo test --workspace`; `cargo run --release -p pgm-xml --bin xml-check -- <maps folder>` runs the XML layer over a folder of published maps.
 
+Releases: `tools/release-macos.sh --version 1.0.0` builds, signs, notarizes and packages the Mac .dmg; `--help` lists the one-time setup.
+
 ## Licence
 
 PGM Pilot is licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The bundled IBM Plex fonts are under the SIL Open Font License (`crates/pgm-pilot/assets/fonts/OFL-IBM-Plex.txt`). No Minecraft assets are included: textures are read at runtime from your own install.
